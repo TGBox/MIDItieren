@@ -1,5 +1,6 @@
 //! Recording of played notes, with export as MIDI and WAV.
 
+use crate::analysis::{Analysis, Mark, Outcome};
 use crate::synth::{self, Instrument, TimedTone};
 use anyhow::Result;
 use midly::num::{u15, u28};
@@ -30,6 +31,9 @@ pub struct Recorder {
     started: Option<Instant>,
     events: Vec<Event>,
     pedal: bool,
+    /// Judged notes with the moment they were played or due.
+    marks: Vec<(Instant, u8, Outcome)>,
+    context: Option<(String, i32)>,
 }
 
 impl Recorder {
@@ -67,6 +71,19 @@ impl Recorder {
         });
     }
 
+    /// Adds a judged note for the timing analysis. `context` names what is being played.
+    pub fn judge(&mut self, at: Instant, pitch: u8, outcome: Outcome, context: (String, i32)) {
+        const MORE: &str = " und weitere";
+        self.marks.push((at, pitch, outcome));
+        match &mut self.context {
+            None => self.context = Some(context),
+            Some((known, _)) if *known != context.0 && !known.ends_with(MORE) => {
+                known.push_str(MORE);
+            }
+            Some(_) => {}
+        }
+    }
+
     pub fn elapsed(&self, now: Instant) -> Duration {
         self.started
             .map_or(Duration::ZERO, |s| now.saturating_duration_since(s))
@@ -74,7 +91,7 @@ impl Recorder {
 
     /// Ends the recording. Returns None if nothing was played.
     pub fn finish(mut self, name: String, now: Instant) -> Option<Take> {
-        self.started?;
+        let started = self.started?;
         let time = self.elapsed(now).as_secs_f64();
         let mut held = BTreeMap::new();
         for event in &self.events {
@@ -90,9 +107,27 @@ impl Recorder {
                 action: Action::Release { pitch },
             });
         }
+        let mut marks: Vec<Mark> = self
+            .marks
+            .iter()
+            .map(|(at, pitch, outcome)| Mark {
+                // Notes missed before the first key press lie before zero.
+                time: at.saturating_duration_since(started).as_secs_f64()
+                    - started.saturating_duration_since(*at).as_secs_f64(),
+                pitch: *pitch,
+                outcome: *outcome,
+            })
+            .collect();
+        marks.sort_by(|a, b| a.time.total_cmp(&b.time));
+        let analysis = self.context.map(|(context, spelling)| Analysis {
+            context,
+            spelling,
+            marks,
+        });
         Some(Take {
             name,
             events: self.events,
+            analysis,
             saved: false,
         })
     }
@@ -103,6 +138,8 @@ impl Recorder {
 pub struct Take {
     pub name: String,
     events: Vec<Event>,
+    /// Present if notes were played along with the metronome or a song in time.
+    pub analysis: Option<Analysis>,
     /// True once it was exported to a file.
     pub saved: bool,
 }

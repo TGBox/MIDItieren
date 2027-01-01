@@ -1,6 +1,6 @@
 # MIDItieren
 
-![Version](https://img.shields.io/badge/version-0.3.0-blue?style=flat)
+![Version](https://img.shields.io/badge/version-0.4.0-blue?style=flat)
 
 Eine App um Klavierspielen mit einem MIDI-Keyboard zu üben.
 
@@ -14,6 +14,7 @@ Eine App um Klavierspielen mit einem MIDI-Keyboard zu üben.
 - **Noten lesen**: Trainer mit sechs Stufen für Violin- und Bassschlüssel. Alle Stücke lassen sich als Notenblatt anzeigen.
 - **Metronom**: neun Taktarten, fünf Unterteilungen, 16 Rhythmen, stille Takte, schrittweise Temposteigerung, Tempo tippen.
 - **Aufnahme**: speichern als MIDI oder WAV, anhören oder direkt als Übung öffnen.
+- **Taktanalyse**: *Mitschneiden* nimmt Durchgänge mit Metronom oder im Modus *Im Takt* auf. Danach siehst du, wie viele Töne genau auf dem Schlag lagen, zu früh, zu spät, falsch oder ausgelassen waren.
 - **Zehn Klänge**, umschaltbare Notennamen (deutsch oder englisch) und Import eigener `.mid`-Dateien.
 
 Der Audio-Eingang (Tonerkennung per Mikrofon oder Line-In) ist noch nicht enthalten.
@@ -59,6 +60,7 @@ Dieses Projekt verwendet **egui / eframe**.
 | `src/rhythm.rs` | Taktarten, Metronom, Rhythmen |
 | `src/midi_input.rs` | MIDI-Keyboard, liefert `InputEvent` |
 | `src/recording.rs` | Aufnahme, Export als MIDI und WAV |
+| `src/analysis.rs`, `src/chart.rs` | Taktanalyse und ihr Diagramm |
 | `src/synth.rs` | Klänge und Schlagzeug |
 | `src/stage.rs`, `src/sheet.rs` | Notenbahn, Klaviatur, Notenblatt |
 | `src/app.rs`, `src/app/` | Anwendungszustand und Oberfläche |

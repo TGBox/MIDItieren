@@ -99,6 +99,69 @@ fn metronome_judges_free_playing() {
     assert!((ms - 30.0).abs() < 0.01, "{ms}");
 }
 
+/// Plays the first section in tempo: one exact note, one late, one wrong, the rest missed.
+fn play_recorded_section(app: &mut MiditierenApp) {
+    app.saved.auto_record = true;
+    app.mode = Mode::Tempo;
+    app.start();
+    let started = app.run.as_ref().unwrap().started;
+    let due: Vec<f64> = (0..3)
+        .map(|beat| app.practice.time_of(f64::from(beat)))
+        .collect();
+    for (time, pitch) in [(due[0], 60), (due[1] + 0.09, 62), (due[2], 65)] {
+        let at = started + Duration::from_secs_f64(time);
+        app.press(pitch, at);
+        app.release(pitch, at);
+    }
+    let end = app.practice.time_of(app.practice.end_beat) + 1.0;
+    app.tick(started + Duration::from_secs_f64(end));
+}
+
+#[test]
+fn run_in_tempo_is_recorded_and_analysed() {
+    let mut app = app();
+    play_recorded_section(&mut app);
+    assert!(app.recorder.is_none() && !app.auto_recording);
+    let analysis = app.takes[0].analysis.as_ref().unwrap();
+    let counts = analysis.counts(50.0);
+    assert_eq!((counts.on_time, counts.early, counts.late), (1, 0, 1));
+    assert_eq!((counts.wrong, counts.missed), (1, 3));
+    assert!(analysis.marks.windows(2).all(|m| m[0].time <= m[1].time));
+    // Hits are placed where they were played, missed notes where they were due.
+    let missed = analysis.marks.iter().find(|m| m.outcome == Outcome::Missed);
+    let due = app.practice.time_of(2.0) - app.practice.time_of(0.0);
+    assert!((missed.unwrap().time - due).abs() < 1e-6);
+
+    app.open_analysis(app.takes[0].name.clone());
+    assert!(app.analysed_take().is_some());
+    app.takes.clear();
+    assert!(app.analysed_take().is_none());
+}
+
+#[test]
+fn metronome_recording_is_analysed_and_waiting_is_not() {
+    let mut app = app();
+    app.toggle_recording();
+    tap(&mut app, 60);
+    app.stop();
+    app.toggle_recording();
+    assert!(app.takes[0].analysis.is_none(), "waiting has no timing");
+
+    app.open_page(Page::Metronome);
+    app.saved.auto_record = true;
+    app.start();
+    let started = app.run.as_ref().unwrap().started;
+    app.tick(started);
+    app.press(60, started + Duration::from_millis(10));
+    app.stop();
+    let counts = app.takes[1].analysis.as_ref().unwrap().counts(50.0);
+    assert_eq!((counts.on_time, counts.total()), (1, 1));
+
+    app.start();
+    app.stop();
+    assert_eq!(app.takes.len(), 2, "silent runs leave no recording");
+}
+
 #[test]
 fn recording_can_be_exported_and_practised() {
     let mut app = app();
@@ -270,4 +333,39 @@ fn screenshots() {
     app.toggle_recording();
     app.toggle_recording();
     save("record", &mut h);
+
+    let app = h.state_mut();
+    app.toggle_recording();
+    let index = index_of(app, "Ode an die Freude (Beethoven)");
+    app.select(index);
+    app.section = None;
+    app.saved.auto_record = true;
+    app.mode = Mode::Tempo;
+    app.start();
+    let started = app.run.as_ref().unwrap().started;
+    let notes: Vec<_> = app
+        .practice
+        .targets
+        .iter()
+        .map(|t| t.note.clone())
+        .collect();
+    for (index, note) in notes.iter().enumerate().filter(|(i, _)| i % 13 != 12) {
+        let wobble = ((index * 37) % 100) as f64 / 1000.0 - 0.045 - index as f64 * 0.0008;
+        let time = app.practice.time_of(note.start) + wobble;
+        let at = started + Duration::from_secs_f64(time);
+        app.tick(at);
+        let pitch = if index % 17 == 16 {
+            note.pitch + 1
+        } else {
+            note.pitch
+        };
+        app.press(pitch, at);
+        app.release(pitch, at + Duration::from_millis(200));
+    }
+    app.tick(started + Duration::from_secs(300));
+    save("song_result", &mut h);
+    let app = h.state_mut();
+    let name = app.takes.last().unwrap().name.clone();
+    app.open_analysis(name);
+    save("analysis", &mut h);
 }
