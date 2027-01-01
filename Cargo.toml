@@ -1,0 +1,26 @@
+[package]
+name = "MIDItieren"
+version = "0.2.0"
+edition = "2021"
+description = "Eine App um Klavierspielen mit einem MIDI-Keyboard zu üben."
+authors = ["Daniel Rösch <daniel.roesch91@gmail.com>"]
+
+[dependencies]
+anyhow = "1.0.106"
+cpal = "0.18.2"
+eframe = { version = "0.31", features = ["persistence"] }
+egui = "0.31"
+midir = "0.11.2"
+midly = "0.5.3"
+rfd = "0.18.0"
+serde = { version = "1.0.230", features = ["derive"] }
+
+[[bin]]
+name = "MIDItieren"
+path = "src/main.rs"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[dev-dependencies]
+egui_kittest = { version = "0.31", features = ["wgpu", "snapshot"] }
