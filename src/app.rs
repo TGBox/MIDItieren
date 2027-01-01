@@ -1,24 +1,36 @@
 //! Application state: connects input, practice engine, sound and user interface.
 
+mod pages;
+#[cfg(test)]
+mod tests;
 mod view;
 
 use crate::lessons::Category;
-use crate::midi_input::{KeyEvent, MidiKeyboard};
-use crate::practice::{self, Mode, Practice, Summary, Verdict};
-use crate::song::{self, Hand, Meter, Song};
-use crate::synth::Synth;
+use crate::midi_input::{InputEvent, KeyEvent, MidiKeyboard};
+use crate::music::{Names, Notation};
+use crate::practice::{Mode, Practice, Summary, Verdict};
+use crate::reading::{ClefChoice, Level, Trainer};
+use crate::recording::{Action, Recorder, Take};
+use crate::rhythm::{self, Drum, Groove, Meter, Metronome, Subdivision};
+use crate::scales::ScaleSetup;
+use crate::song::{self, Hand, Song};
+use crate::stage::KeyLabels;
+use crate::synth::{Instrument, Synth, TimedTone, Tone};
 use crate::theme;
 use anyhow::{Context, Result};
 use egui::Key;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Sounds are handed to the audio thread this far ahead.
 const LOOKAHEAD_S: f64 = 0.15;
 const START_DELAY: Duration = Duration::from_millis(250);
 const METER_MARKS: usize = 16;
+/// Sections with at least this result count as learned.
+const MASTERED_PERCENT: u32 = 90;
 
 /// Two rows of the PC keyboard laid out like piano keys, starting at C4.
 /// Physical positions are used, so this also works on QWERTZ keyboards.
@@ -40,6 +52,43 @@ const PC_KEYS: [Key; 16] = [
     Key::L,
     Key::P,
 ];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Page {
+    Lessons,
+    Songs,
+    Scales,
+    Reading,
+    Metronome,
+    Record,
+}
+
+impl Page {
+    const ALL: [Self; 6] = [
+        Self::Lessons,
+        Self::Songs,
+        Self::Scales,
+        Self::Reading,
+        Self::Metronome,
+        Self::Record,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Lessons => "Lektionen",
+            Self::Songs => "Lieder",
+            Self::Scales => "Tonleitern",
+            Self::Reading => "Noten lesen",
+            Self::Metronome => "Metronom",
+            Self::Record => "Spielen & Aufnehmen",
+        }
+    }
+
+    /// Pages on which the metronome runs on its own.
+    fn has_metronome(self) -> bool {
+        matches!(self, Self::Metronome | Self::Record)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HandFilter {
@@ -68,13 +117,25 @@ impl HandFilter {
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 struct Saved {
+    notation: Notation,
+    instrument: Instrument,
     tempo_percent: u32,
     /// Subtracted from every key press before timing is judged.
     latency_ms: f64,
     volume: f32,
     /// Also play the built-in sound for keys pressed on the MIDI keyboard.
     midi_sound: bool,
-    free_bpm: u32,
+    metronome: Metronome,
+    /// Accompany exercises with the matching groove instead of clicks.
+    use_groove: bool,
+    practice_subdivision: Subdivision,
+    /// Show sheet music instead of falling notes.
+    sheet_view: bool,
+    sheet_names: bool,
+    key_labels: KeyLabels,
+    scale: ScaleSetup,
+    clef: ClefChoice,
+    level: Level,
     best: BTreeMap<String, u32>,
     imported: Vec<PathBuf>,
 }
@@ -82,11 +143,21 @@ struct Saved {
 impl Default for Saved {
     fn default() -> Self {
         Self {
+            notation: Notation::default(),
+            instrument: Instrument::default(),
             tempo_percent: 70,
             latency_ms: 0.0,
             volume: 0.6,
             midi_sound: false,
-            free_bpm: 80,
+            metronome: Metronome::default(),
+            use_groove: false,
+            practice_subdivision: Subdivision::None,
+            sheet_view: false,
+            sheet_names: true,
+            key_labels: KeyLabels::default(),
+            scale: ScaleSetup::default(),
+            clef: ClefChoice::default(),
+            level: Level::default(),
             best: BTreeMap::new(),
             imported: Vec::new(),
         }
@@ -94,16 +165,35 @@ impl Default for Saved {
 }
 
 struct Entry {
-    /// None for imported files.
+    /// None for own pieces.
     category: Option<Category>,
     path: Option<PathBuf>,
     song: Song,
 }
 
+impl Entry {
+    fn is_lesson(&self) -> bool {
+        self.category
+            .is_some_and(|c| Category::LESSONS.contains(&c))
+    }
+}
+
+/// A scheduled bar, used to judge free playing and to show the beat.
+#[derive(Clone, Copy)]
+struct Bar {
+    index: u32,
+    start: f64,
+    seconds_per_quarter: f64,
+}
+
 /// Clock of a running exercise or metronome.
 struct Run {
     started: Instant,
-    next_pulse: u32,
+    next_bar: u32,
+    /// Start of the next bar of the free metronome.
+    next_bar_time: f64,
+    bars: VecDeque<Bar>,
+    drums: VecDeque<(f64, Drum)>,
     next_note: usize,
 }
 
@@ -111,40 +201,75 @@ impl Run {
     fn new() -> Self {
         Self {
             started: Instant::now() + START_DELAY,
-            next_pulse: 0,
+            next_bar: 0,
+            next_bar_time: 0.0,
+            bars: VecDeque::new(),
+            drums: VecDeque::new(),
             next_note: 0,
         }
     }
 
     fn time(&self, at: Instant) -> f64 {
-        if at >= self.started {
-            at.duration_since(self.started).as_secs_f64()
-        } else {
-            -self.started.duration_since(at).as_secs_f64()
-        }
+        signed_seconds(self.started, at)
     }
 
     fn instant(&self, time: f64) -> Instant {
         self.started + Duration::from_secs_f64(time.max(0.0))
     }
+
+    /// Bar that sounds at a time; the first bar also covers the moments before it.
+    fn bar_at(&self, time: f64) -> Option<Bar> {
+        let current = self.bars.iter().rev().find(|b| b.start <= time);
+        current.or(self.bars.front()).copied()
+    }
+}
+
+fn signed_seconds(from: Instant, to: Instant) -> f64 {
+    if to >= from {
+        to.duration_since(from).as_secs_f64()
+    } else {
+        -from.duration_since(to).as_secs_f64()
+    }
+}
+
+/// Plays back a recording.
+struct Player {
+    take: usize,
+    tones: Vec<TimedTone>,
+    started: Instant,
+    next: usize,
 }
 
 pub struct MiditierenApp {
     saved: Saved,
+    page: Page,
     entries: Vec<Entry>,
-    /// Index into `entries`, None for free play.
-    selected: Option<usize>,
-    /// Section of the selected song, None for the whole song.
+    /// Indices into `entries` for the two library pages.
+    lesson: usize,
+    piece: usize,
+    search: String,
+    scale_song: Song,
+    /// Section of the current song, None for the whole song.
     section: Option<usize>,
     hands: HandFilter,
     mode: Mode,
+    sheet: bool,
     practice: Practice,
     run: Option<Run>,
     summary: Option<Summary>,
     verdict: Option<Verdict>,
     offsets: VecDeque<f64>,
+    trainer: Trainer,
+    taps: Vec<Instant>,
+    recorder: Option<Recorder>,
+    takes: Vec<Take>,
+    take_count: u32,
+    player: Option<Player>,
+    /// Receives the result of a running file export and the affected take name.
+    export: Option<Receiver<Result<String, String>>>,
     /// Held keys and whether they were correct.
     held: BTreeMap<u8, bool>,
+    pedal: bool,
     pc_held: BTreeMap<Key, u8>,
     mouse_key: Option<u8>,
     shown_position: f64,
@@ -152,8 +277,8 @@ pub struct MiditierenApp {
     keyboard: MidiKeyboard,
     use_devices: bool,
     synth: Option<Synth>,
-    /// Problem shown to the user, for example an unreadable file.
-    notice: Option<String>,
+    /// Message in the status bar and whether it reports a problem.
+    notice: Option<(String, bool)>,
 }
 
 impl MiditierenApp {
@@ -168,9 +293,10 @@ impl MiditierenApp {
         match Synth::new() {
             Ok(synth) => {
                 synth.set_volume(app.saved.volume);
+                synth.set_instrument(app.saved.instrument);
                 app.synth = Some(synth);
             }
-            Err(error) => app.notice = Some(format!("Kein Ton verfügbar: {error:#}")),
+            Err(error) => app.warn(format!("Kein Ton verfügbar: {error:#}")),
         }
         app
     }
@@ -188,22 +314,37 @@ impl MiditierenApp {
         for path in &saved.imported {
             match load_file(path) {
                 Ok(entry) => entries.push(entry),
-                Err(error) => notice = Some(format!("{error:#}")),
+                Err(error) => notice = Some((format!("{error:#}"), true)),
             }
         }
+        let seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos() as u64);
         let mut app = Self {
-            saved,
+            page: Page::Lessons,
+            lesson: entries.iter().position(Entry::is_lesson).unwrap_or(0),
+            piece: entries.iter().position(|e| !e.is_lesson()).unwrap_or(0),
             entries,
-            selected: None,
-            section: None,
+            search: String::new(),
+            scale_song: saved.scale.song(),
+            section: Some(0),
             hands: HandFilter::Both,
             mode: Mode::Wait,
+            sheet: false,
             practice: Practice::new(Mode::Wait, Vec::new(), (0.0, 0.0), Meter::FOUR_FOUR, 60.0),
             run: None,
             summary: None,
             verdict: None,
             offsets: VecDeque::new(),
+            trainer: Trainer::new(saved.clef, saved.level, seed),
+            taps: Vec::new(),
+            recorder: None,
+            takes: Vec::new(),
+            take_count: 0,
+            player: None,
+            export: None,
             held: BTreeMap::new(),
+            pedal: false,
             pc_held: BTreeMap::new(),
             mouse_key: None,
             shown_position: 0.0,
@@ -212,19 +353,69 @@ impl MiditierenApp {
             use_devices: false,
             synth: None,
             notice,
+            saved,
         };
-        app.select((!app.entries.is_empty()).then_some(0));
+        app.open_song();
         app
     }
 
-    fn song(&self) -> Option<&Song> {
-        self.entries.get(self.selected?).map(|entry| &entry.song)
+    fn warn(&mut self, text: String) {
+        self.notice = Some((text, true));
     }
 
-    fn select(&mut self, index: Option<usize>) {
-        self.selected = index;
+    fn inform(&mut self, text: String) {
+        self.notice = Some((text, false));
+    }
+
+    /// Song on the current page, None on pages without exercises.
+    fn song(&self) -> Option<&Song> {
+        let index = match self.page {
+            Page::Lessons => self.lesson,
+            Page::Songs => self.piece,
+            Page::Scales => return Some(&self.scale_song),
+            Page::Reading | Page::Metronome | Page::Record => return None,
+        };
+        self.entries.get(index).map(|entry| &entry.song)
+    }
+
+    /// Note names in the user's notation, spelled for the current song.
+    fn names(&self) -> Names {
+        Names {
+            notation: self.saved.notation,
+            fifths: self.song().map_or(0, |s| s.spelling),
+        }
+    }
+
+    fn open_page(&mut self, page: Page) {
+        self.page = page;
+        self.open_song();
+    }
+
+    /// Opens a library entry on its page.
+    fn select(&mut self, index: usize) {
+        let Some(entry) = self.entries.get(index) else {
+            return;
+        };
+        if entry.is_lesson() {
+            self.page = Page::Lessons;
+            self.lesson = index;
+        } else {
+            self.page = Page::Songs;
+            self.piece = index;
+        }
+        self.open_song();
+    }
+
+    fn open_song(&mut self) {
         // Beginners start with the first section instead of the whole song.
-        self.section = index.map(|_| 0);
+        self.section = Some(0);
+        self.hands = HandFilter::Both;
+        self.sheet = self.saved.sheet_view || self.song().is_some_and(|s| s.prefers_sheet);
+        self.reset();
+    }
+
+    fn update_scale(&mut self) {
+        self.scale_song = self.saved.scale.song();
         self.hands = HandFilter::Both;
         self.reset();
     }
@@ -250,7 +441,11 @@ impl MiditierenApp {
         let bpm = song.bpm * f64::from(self.saved.tempo_percent) / 100.0;
         let meter = song.meter;
         self.practice = Practice::new(self.mode, notes, (start, end), meter, bpm);
-        self.shown_position = start;
+        // While waiting, the first note is next even if the passage starts with a rest.
+        self.shown_position = match self.mode {
+            Mode::Wait => self.practice.position(0.0),
+            Mode::Tempo | Mode::Listen => start,
+        };
     }
 
     fn start(&mut self) {
@@ -258,14 +453,19 @@ impl MiditierenApp {
         self.run = Some(Run::new());
     }
 
+    /// Stops exercises, the metronome and playback. A recording continues.
     fn stop(&mut self) {
         self.run = None;
+        self.player = None;
         if let Some(synth) = &self.synth {
             synth.silence();
         }
     }
 
     fn toggle(&mut self) {
+        if self.page == Page::Reading {
+            return;
+        }
         if self.run.is_some() {
             self.stop();
         } else {
@@ -273,11 +473,21 @@ impl MiditierenApp {
         }
     }
 
+    /// Title used for saved results.
+    fn score_title(&self) -> Option<String> {
+        let title = &self.song()?.title;
+        Some(if self.page == Page::Scales {
+            let scale = self.saved.scale;
+            format!("{title} {:?} {}", scale.pattern, scale.octaves)
+        } else {
+            title.clone()
+        })
+    }
+
     /// Key for the best result of the current selection.
     fn score_key(&self) -> Option<String> {
-        let song = self.song()?;
         let part = match self.section {
-            Some(index) => song.sections.get(index)?.name.as_str(),
+            Some(index) => self.song()?.sections.get(index)?.name.as_str(),
             None => "Ganzes Stück",
         };
         let mode = match self.mode {
@@ -285,82 +495,191 @@ impl MiditierenApp {
             Mode::Tempo => "Im Takt",
             Mode::Listen => return None,
         };
+        let title = self.score_title()?;
         Some(format!(
-            "{} | {part} | {} | {mode}",
-            song.title,
+            "{title} | {part} | {} | {mode}",
             self.hands.label()
         ))
     }
 
+    /// Number of sections of a song that were played well, in any mode.
+    fn mastered(&self, song: &Song) -> usize {
+        song.sections
+            .iter()
+            .filter(|section| {
+                let prefix = format!("{} | {} |", song.title, section.name);
+                self.saved
+                    .best
+                    .range(prefix.clone()..)
+                    .take_while(|(key, _)| key.starts_with(&prefix))
+                    .any(|(_, percent)| *percent >= MASTERED_PERCENT)
+            })
+            .count()
+    }
+
     fn handle_key(&mut self, event: KeyEvent, audible: bool) {
-        if event.velocity == 0 {
-            self.held.remove(&event.pitch);
-            if let Some(synth) = self.synth.as_ref().filter(|_| audible) {
-                synth.release(event.pitch);
+        let KeyEvent {
+            pitch,
+            velocity,
+            at,
+        } = event;
+        if let Some(recorder) = &mut self.recorder {
+            let action = if velocity == 0 {
+                Action::Release { pitch }
+            } else {
+                Action::Press { pitch, velocity }
+            };
+            recorder.push(action, at);
+        }
+        let synth = self.synth.as_ref().filter(|_| audible);
+        if velocity == 0 {
+            self.held.remove(&pitch);
+            if let Some(synth) = synth {
+                synth.release(pitch);
             }
             return;
         }
-        if let Some(synth) = self.synth.as_ref().filter(|_| audible) {
-            synth.play(event.pitch, event.at, None);
+        if let Some(synth) = synth {
+            let tone = Tone {
+                pitch,
+                velocity,
+                duration: None,
+            };
+            synth.play(tone, at);
         }
-        let mut good = true;
-        let waiting = self.selected.is_some() && self.mode == Mode::Wait;
-        if waiting && self.run.is_none() && self.summary.is_none() {
+        let good = self.judge(pitch, at);
+        self.held.insert(pitch, good);
+    }
+
+    /// Judges a pressed key for the current page, returns false for mistakes.
+    fn judge(&mut self, pitch: u8, at: Instant) -> bool {
+        let names = self.names();
+        if self.page == Page::Reading {
+            return self.trainer.answer(pitch, names, at);
+        }
+        let has_song = self.song().is_some();
+        if has_song && self.mode == Mode::Wait && self.run.is_none() && self.summary.is_none() {
             // Nothing is timed here, so playing the first note is enough to begin.
             self.run = Some(Run::new());
         }
-        if let Some(run) = &self.run {
-            let time = run.time(event.at) - self.saved.latency_ms / 1000.0;
-            let verdict = if self.selected.is_some() {
-                self.practice.note_on(event.pitch, time)
-            } else {
-                let pulse = 60.0 / f64::from(self.saved.free_bpm.max(1));
-                Some(Verdict::Timed(practice::grid_offset_ms(time, pulse)))
-            };
-            if let Some(verdict) = verdict {
-                good = verdict.is_good();
-                if let Verdict::Timed(ms) = verdict {
-                    if self.offsets.len() == METER_MARKS {
-                        self.offsets.pop_front();
-                    }
-                    self.offsets.push_back(ms);
-                }
-                self.verdict = Some(verdict);
+        let Some(run) = &self.run else {
+            return true;
+        };
+        let time = run.time(at) - self.saved.latency_ms / 1000.0;
+        let verdict = if has_song {
+            self.practice.note_on(pitch, time)
+        } else {
+            run.bar_at(time).map(|bar| {
+                let position = (time - bar.start) / bar.seconds_per_quarter;
+                let offset = rhythm::grid_offset(position, self.saved.metronome.subdivision);
+                Verdict::Timed(offset * bar.seconds_per_quarter * 1000.0)
+            })
+        };
+        let Some(verdict) = verdict else {
+            return true;
+        };
+        if let Verdict::Timed(ms) = verdict {
+            if self.offsets.len() == METER_MARKS {
+                self.offsets.pop_front();
             }
+            self.offsets.push_back(ms);
         }
-        self.held.insert(event.pitch, good);
+        let good = verdict.is_good();
+        self.verdict = Some(verdict);
+        good
     }
 
-    /// Advances the running exercise and schedules upcoming sounds.
+    fn handle_pedal(&mut self, down: bool, at: Instant) {
+        self.pedal = down;
+        if let Some(recorder) = &mut self.recorder {
+            recorder.push(Action::Pedal(down), at);
+        }
+        if let Some(synth) = self.synth.as_ref().filter(|_| self.saved.midi_sound) {
+            synth.pedal(down);
+        }
+    }
+
+    /// Advances running exercises and playback and schedules upcoming sounds.
     fn tick(&mut self, now: Instant) {
-        let Some(run) = &mut self.run else {
+        self.tick_player(now);
+        let Some(mut run) = self.run.take() else {
             return;
         };
         let time = run.time(now);
         let horizon = time + LOOKAHEAD_S;
-        if self.selected.is_none() {
-            let pulse = 60.0 / f64::from(self.saved.free_bpm.max(1));
-            while f64::from(run.next_pulse) * pulse <= horizon {
-                let at = run.instant(f64::from(run.next_pulse) * pulse);
-                if let Some(synth) = &self.synth {
-                    synth.click(at, run.next_pulse % 4 == 0);
-                }
-                run.next_pulse += 1;
-            }
-            return;
+        let has_song = self.song().is_some();
+        if has_song {
+            self.schedule_exercise(&mut run, horizon);
+        } else {
+            self.schedule_metronome(&mut run, horizon);
         }
+        while let Some((at, drum)) = run.drums.front().copied().filter(|(t, _)| *t <= horizon) {
+            if let Some(synth) = &self.synth {
+                synth.drum(drum, run.instant(at));
+            }
+            run.drums.pop_front();
+        }
+        self.run = Some(run);
 
+        if has_song {
+            let judged = time - self.saved.latency_ms / 1000.0;
+            self.practice.advance(judged);
+            if self.practice.is_finished(judged) {
+                self.finish();
+            }
+        }
+    }
+
+    fn schedule_metronome(&self, run: &mut Run, horizon: f64) {
+        let metronome = &self.saved.metronome;
+        while run.next_bar_time <= horizon {
+            let index = run.next_bar;
+            let start = run.next_bar_time;
+            let seconds_per_quarter = 60.0 / f64::from(metronome.bpm_in_bar(index));
+            let hits = metronome.hits(index).into_iter();
+            run.drums
+                .extend(hits.map(|h| (start + h.offset * seconds_per_quarter, h.drum)));
+            run.bars.push_back(Bar {
+                index,
+                start,
+                seconds_per_quarter,
+            });
+            if run.bars.len() > 4 {
+                run.bars.pop_front();
+            }
+            run.next_bar += 1;
+            run.next_bar_time += metronome.meter().bar_len() * seconds_per_quarter;
+        }
+    }
+
+    fn schedule_exercise(&self, run: &mut Run, horizon: f64) {
         match self.mode {
+            Mode::Wait => {}
             Mode::Tempo => {
-                while let Some((pulse, accent)) = self
+                let Some(song) = self.song() else {
+                    return;
+                };
+                let (meter, groove) = (song.meter, song.groove);
+                while let Some(start) = self
                     .practice
-                    .pulse(run.next_pulse)
-                    .filter(|(pulse, _)| *pulse <= horizon)
+                    .bar_time(run.next_bar)
+                    .filter(|start| *start <= horizon)
                 {
-                    if let Some(synth) = &self.synth {
-                        synth.click(run.instant(pulse), accent);
-                    }
-                    run.next_pulse += 1;
+                    // The count-in is always a plain click.
+                    let hits = if run.next_bar == 0 {
+                        rhythm::bar_hits(meter, Groove::Click, Subdivision::None)
+                    } else {
+                        let groove = if self.saved.use_groove {
+                            groove
+                        } else {
+                            Groove::Click
+                        };
+                        rhythm::bar_hits(meter, groove, self.saved.practice_subdivision)
+                    };
+                    let beat = self.practice.seconds_per_beat();
+                    run.drums
+                        .extend(hits.into_iter().map(|h| (start + h.offset * beat, h.drum)));
+                    run.next_bar += 1;
                 }
             }
             Mode::Listen => {
@@ -372,19 +691,49 @@ impl MiditierenApp {
                     }
                     let length = self.practice.time_of(note.start + note.duration) - begin;
                     if let Some(synth) = &self.synth {
-                        let length = Duration::from_secs_f64((length * 0.92).max(0.05));
-                        synth.play(note.pitch, run.instant(begin), Some(length));
+                        // The melody stands out from the accompaniment.
+                        let velocity = if note.hand == Hand::Right { 96 } else { 70 };
+                        let tone = Tone {
+                            pitch: note.pitch,
+                            velocity,
+                            duration: Some(Duration::from_secs_f64((length * 0.92).max(0.05))),
+                        };
+                        synth.play(tone, run.instant(begin));
                     }
                     run.next_note += 1;
                 }
             }
-            Mode::Wait => {}
         }
+    }
 
-        let judged = time - self.saved.latency_ms / 1000.0;
-        self.practice.advance(judged);
-        if self.practice.is_finished(judged) {
-            self.finish();
+    fn tick_player(&mut self, now: Instant) {
+        let Some(player) = &mut self.player else {
+            return;
+        };
+        let time = signed_seconds(player.started, now);
+        while let Some(tone) = player
+            .tones
+            .get(player.next)
+            .filter(|t| t.start <= time + LOOKAHEAD_S)
+        {
+            if let Some(synth) = &self.synth {
+                let at = player.started + Duration::from_secs_f64(tone.start);
+                let duration = Some(Duration::from_secs_f64(tone.length));
+                let (pitch, velocity) = (tone.pitch, tone.velocity);
+                synth.play(
+                    Tone {
+                        pitch,
+                        velocity,
+                        duration,
+                    },
+                    at,
+                );
+            }
+            player.next += 1;
+        }
+        let end = player.tones.iter().map(|t| t.start + t.length);
+        if time > end.fold(0.0, f64::max) {
+            self.player = None;
         }
     }
 
@@ -400,13 +749,114 @@ impl MiditierenApp {
         self.summary = Some(summary);
     }
 
+    fn toggle_recording(&mut self) {
+        let Some(recorder) = self.recorder.take() else {
+            self.player = None;
+            self.recorder = Some(Recorder::new(self.pedal));
+            return;
+        };
+        let name = format!("Aufnahme {}", self.take_count + 1);
+        match recorder.finish(name.clone(), Instant::now()) {
+            Some(take) => {
+                self.take_count += 1;
+                self.takes.push(take);
+                let page = Page::Record.label();
+                self.inform(format!("{name} liegt unter \"{page}\" bereit."));
+            }
+            None => self.inform("Nichts aufgenommen, es wurde keine Taste gespielt.".to_owned()),
+        }
+    }
+
+    fn play_take(&mut self, index: usize) {
+        self.stop();
+        if let Some(take) = self.takes.get(index) {
+            self.player = Some(Player {
+                take: index,
+                tones: take.tones(),
+                started: Instant::now() + Duration::from_millis(100),
+                next: 0,
+            });
+        }
+    }
+
+    fn take_as_midi(&self, take: &Take) -> Result<Vec<u8>> {
+        take.to_midi(self.saved.metronome.bpm, self.saved.instrument)
+    }
+
+    /// Writes a take to a MIDI or WAV file, chosen by `as_wav`.
+    fn export_take(&mut self, index: usize, path: PathBuf, as_wav: bool) {
+        let Some(take) = self.takes.get(index) else {
+            return;
+        };
+        let take = take.clone();
+        let (bpm, instrument) = (self.saved.metronome.bpm, self.saved.instrument);
+        let (sender, receiver) = channel();
+        // Rendering a long recording takes a while, so the window must not wait for it.
+        std::thread::spawn(move || {
+            let bytes = if as_wav {
+                take.to_wav(instrument)
+            } else {
+                take.to_midi(bpm, instrument)
+            };
+            let result = bytes
+                .and_then(|bytes| {
+                    let shown = path.display();
+                    std::fs::write(&path, bytes)
+                        .with_context(|| format!("{shown} lässt sich nicht schreiben"))
+                })
+                .map(|()| take.name)
+                .map_err(|error| format!("{error:#}"));
+            // The receiver is gone if the app was closed meanwhile.
+            let _ = sender.send(result);
+        });
+        self.export = Some(receiver);
+    }
+
+    fn poll_export(&mut self) {
+        let Some(receiver) = &self.export else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(Ok(name)) => {
+                if let Some(take) = self.takes.iter_mut().find(|t| t.name == name) {
+                    take.saved = true;
+                }
+                self.inform(format!("{name} wurde gespeichert."));
+            }
+            Ok(Err(error)) => self.warn(error),
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                self.warn("Das Speichern ist fehlgeschlagen.".to_owned());
+            }
+        }
+        self.export = None;
+    }
+
+    /// Opens a take as a practice piece.
+    fn practise_take(&mut self, index: usize) {
+        let Some(take) = self.takes.get(index) else {
+            return;
+        };
+        let song = self
+            .take_as_midi(take)
+            .and_then(|bytes| song::import_midi(&take.name, &bytes));
+        match song {
+            Ok(song) => {
+                self.entries.push(Entry {
+                    category: None,
+                    path: None,
+                    song,
+                });
+                self.select(self.entries.len() - 1);
+            }
+            Err(error) => self.warn(format!("{error:#}")),
+        }
+    }
+
     fn import(&mut self, path: &Path) {
-        if let Some(index) = self
-            .entries
-            .iter()
-            .position(|e| e.path.as_deref() == Some(path))
-        {
-            self.select(Some(index));
+        let known = |e: &Entry| e.path.as_deref() == Some(path);
+        if let Some(index) = self.entries.iter().position(known) {
+            self.select(index);
             return;
         }
         match load_file(path) {
@@ -414,19 +864,43 @@ impl MiditierenApp {
                 self.notice = None;
                 self.entries.push(entry);
                 self.saved.imported.push(path.to_owned());
-                self.select(Some(self.entries.len() - 1));
+                self.select(self.entries.len() - 1);
             }
-            Err(error) => self.notice = Some(format!("{error:#}")),
+            Err(error) => self.warn(format!("{error:#}")),
         }
     }
 
-    /// Removes an imported song from the list. The file itself is kept.
+    /// Removes an own piece from the list. Its file is kept.
     fn remove(&mut self, index: usize) {
+        // Own pieces follow all built-in entries, so lesson indices stay valid.
         let entry = self.entries.remove(index);
-        self.saved
-            .imported
-            .retain(|p| Some(p) != entry.path.as_ref());
-        self.select(None);
+        if let Some(path) = entry.path {
+            self.saved.imported.retain(|p| *p != path);
+        }
+        self.piece = self
+            .entries
+            .iter()
+            .position(|e| !e.is_lesson())
+            .unwrap_or(0);
+        self.open_song();
+    }
+
+    fn tap_tempo(&mut self, now: Instant) {
+        const MAX_GAP: Duration = Duration::from_secs(2);
+        if self.taps.last().is_some_and(|last| now - *last > MAX_GAP) {
+            self.taps.clear();
+        }
+        self.taps.push(now);
+        if self.taps.len() > 6 {
+            self.taps.remove(0);
+        }
+        if let [first, .., last] = self.taps[..] {
+            let gaps = (self.taps.len() - 1) as f64;
+            let seconds = last.duration_since(first).as_secs_f64().max(0.01);
+            let bpm = (60.0 * gaps / seconds).round() as u32;
+            let (low, high) = (*Metronome::BPM.start(), *Metronome::BPM.end());
+            self.saved.metronome.bpm = bpm.clamp(low, high);
+        }
     }
 
     fn collect_input(&mut self, ctx: &egui::Context) {
@@ -435,7 +909,10 @@ impl MiditierenApp {
             self.keyboard.rescan(move || wake.request_repaint());
         }
         for event in self.keyboard.drain() {
-            self.handle_key(event, self.saved.midi_sound);
+            match event {
+                InputEvent::Key(key) => self.handle_key(key, self.saved.midi_sound),
+                InputEvent::Pedal { down, at } => self.handle_pedal(down, at),
+            }
         }
         if self.keyboard.connected().is_none() && self.pc_held.is_empty() {
             // An unplugged keyboard never sends its releases.
@@ -522,9 +999,10 @@ impl MiditierenApp {
 
     fn update_ui(&mut self, ctx: &egui::Context) {
         self.collect_input(ctx);
+        self.poll_export();
         let now = Instant::now();
         self.tick(now);
-        if let Some(run) = &self.run {
+        if let Some(run) = self.run.as_ref().filter(|_| self.song().is_some()) {
             let target = self.practice.position(run.time(now));
             self.shown_position = if self.mode == Mode::Wait {
                 let dt = f64::from(ctx.input(|i| i.stable_dt)).min(0.1);
@@ -534,8 +1012,10 @@ impl MiditierenApp {
             };
         }
         self.show(ctx);
-        if self.run.is_some() {
+        if self.run.is_some() || self.player.is_some() {
             ctx.request_repaint();
+        } else if self.recorder.is_some() || self.export.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(200));
         } else if self.use_devices {
             // Keeps looking for newly connected keyboards.
             ctx.request_repaint_after(Duration::from_secs(1));
@@ -570,136 +1050,4 @@ fn load_file(path: &Path) -> Result<Entry> {
         path: Some(path.to_owned()),
         song,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::lessons;
-    use egui_kittest::Harness;
-
-    fn app() -> MiditierenApp {
-        MiditierenApp::without_devices(lessons::built_in().unwrap(), Saved::default())
-    }
-
-    fn tap(app: &mut MiditierenApp, pitch: u8) {
-        let now = Instant::now();
-        app.press(pitch, now);
-        app.release(pitch, now);
-    }
-
-    #[test]
-    fn wait_mode_runs_to_a_saved_result() {
-        let mut app = app();
-        app.start();
-        for pitch in [60, 62, 63, 64, 65, 67] {
-            tap(&mut app, pitch);
-        }
-        app.tick(Instant::now());
-        assert!(app.run.is_none());
-        let summary = app.summary.as_ref().unwrap();
-        assert_eq!((summary.hits, summary.wrong), (5, 1));
-        assert_eq!(app.saved.best.values().copied().collect::<Vec<_>>(), [83]);
-    }
-
-    #[test]
-    fn tempo_mode_respects_latency_setting() {
-        let mut app = app();
-        app.mode = Mode::Tempo;
-        app.saved.latency_ms = 40.0;
-        app.start();
-        let due = app.practice.time_of(0.0) + 0.040;
-        let at = app.run.as_ref().unwrap().instant(due);
-        app.press(60, at);
-        let Some(Verdict::Timed(ms)) = app.verdict else {
-            panic!("expected a timed note");
-        };
-        assert!(ms.abs() < 0.01, "{ms}");
-    }
-
-    #[test]
-    fn wait_mode_starts_with_the_first_note() {
-        let mut app = app();
-        tap(&mut app, 60);
-        assert!(app.run.is_some());
-        assert_eq!(app.verdict, Some(Verdict::Correct));
-    }
-
-    #[test]
-    fn broken_file_shows_a_notice_and_keeps_the_song() {
-        let mut app = app();
-        app.import(Path::new("does-not-exist.mid"));
-        assert!(app.notice.is_some());
-        assert_eq!(app.selected, Some(0));
-    }
-
-    fn harness(app: MiditierenApp) -> Harness<'static, MiditierenApp> {
-        let mut harness = Harness::builder()
-            .with_size([1280.0, 820.0])
-            .build_state(|ctx, app: &mut MiditierenApp| app.update_ui(ctx), app);
-        theme::apply(&harness.ctx);
-        harness.run_steps(3);
-        harness
-    }
-
-    #[test]
-    fn space_and_pc_keys_drive_the_exercise() {
-        let mut harness = harness(app());
-        harness.input_mut().focused = true;
-        harness.press_key(Key::Space);
-        harness.run_steps(2);
-        assert!(harness.state().run.is_some());
-        harness.press_key(Key::A);
-        harness.run_steps(2);
-        assert_eq!(harness.state().verdict, Some(Verdict::Correct));
-        assert!(harness.state().held.is_empty(), "key was released");
-    }
-
-    /// Writes pictures of the main states to `target/screens` for visual checks.
-    /// Needs a graphics adapter: `cargo test screenshots -- --ignored`
-    #[test]
-    #[ignore = "needs a graphics adapter"]
-    fn screenshots() {
-        let save = |name: &str, harness: &mut Harness<'static, MiditierenApp>| {
-            harness.run_steps(3);
-            let dir = Path::new("target/screens");
-            std::fs::create_dir_all(dir).unwrap();
-            let image = harness.render().unwrap();
-            image.save(dir.join(format!("{name}.png"))).unwrap();
-        };
-        let mut h = harness(app());
-        save("start", &mut h);
-
-        h.state_mut().select(Some(8));
-        h.state_mut().start();
-        h.state_mut().press(48, Instant::now());
-        h.state_mut().press(66, Instant::now());
-        save("waiting", &mut h);
-
-        let app = h.state_mut();
-        app.select(Some(4));
-        app.mode = Mode::Tempo;
-        app.start();
-        for (beat, pitch, off) in [
-            (0.0, 60, 0.02),
-            (1.0, 62, -0.09),
-            (2.0, 64, 0.1),
-            (3.0, 65, 0.0),
-        ] {
-            let time = app.practice.time_of(beat) + off;
-            let at = app.run.as_ref().unwrap().instant(time);
-            app.press(pitch, at);
-            app.release(pitch, at);
-        }
-        app.finish();
-        save("result", &mut h);
-
-        let app = h.state_mut();
-        app.select(None);
-        for pitch in [60, 64, 67] {
-            app.held.insert(pitch, true);
-        }
-        app.pc_held.insert(Key::A, 60);
-        save("free", &mut h);
-    }
 }

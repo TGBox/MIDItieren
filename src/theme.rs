@@ -16,19 +16,37 @@ pub const BAD: Color32 = Color32::from_rgb(232, 104, 86);
 pub const WHITE_KEY: Color32 = Color32::from_rgb(238, 234, 224);
 pub const BLACK_KEY: Color32 = Color32::from_rgb(30, 32, 34);
 pub const INK: Color32 = Color32::from_rgb(24, 26, 28);
+/// Sheet music background and the darker status colours used on it.
+pub const PAPER: Color32 = Color32::from_rgb(246, 242, 232);
+pub const STAFF_LINE: Color32 = Color32::from_rgb(112, 108, 100);
+pub const GOOD_INK: Color32 = Color32::from_rgb(30, 130, 62);
+pub const BAD_INK: Color32 = Color32::from_rgb(190, 48, 34);
+pub const NEXT_INK: Color32 = Color32::from_rgb(178, 98, 0);
+
+/// Font family with clefs, rests and accidentals.
+pub fn music() -> FontFamily {
+    FontFamily::Name("music".into())
+}
 
 pub fn apply(ctx: &egui::Context) {
-    // Segoe UI ships with Windows. Elsewhere the egui default font is used.
+    // Both fonts ship with Windows. Elsewhere the egui default fonts are used.
+    let mut fonts = FontDefinitions::default();
+    let defaults = fonts.families.get(&FontFamily::Proportional);
+    let mut music_fonts = defaults.cloned().unwrap_or_default();
+    if let Ok(bytes) = std::fs::read("C:/Windows/Fonts/seguisym.ttf") {
+        let data = Arc::new(FontData::from_owned(bytes));
+        fonts.font_data.insert("symbols".to_owned(), data);
+        music_fonts.insert(0, "symbols".to_owned());
+    }
+    fonts.families.insert(music(), music_fonts);
     if let Ok(bytes) = std::fs::read("C:/Windows/Fonts/segoeui.ttf") {
-        let mut fonts = FontDefinitions::default();
-        fonts
-            .font_data
-            .insert("segoe".to_owned(), Arc::new(FontData::from_owned(bytes)));
+        let data = Arc::new(FontData::from_owned(bytes));
+        fonts.font_data.insert("segoe".to_owned(), data);
         if let Some(family) = fonts.families.get_mut(&FontFamily::Proportional) {
             family.insert(0, "segoe".to_owned());
         }
-        ctx.set_fonts(fonts);
     }
+    ctx.set_fonts(fonts);
 
     let mut visuals = Visuals::dark();
     visuals.panel_fill = PANEL;
@@ -48,10 +66,13 @@ pub fn apply(ctx: &egui::Context) {
     }
     visuals.widgets.inactive.weak_bg_fill = RAISED;
     visuals.widgets.inactive.bg_fill = RAISED;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(78, 92, 98));
     ctx.set_theme(egui::Theme::Dark);
     ctx.set_visuals(visuals);
     ctx.style_mut(|style| {
         style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+        // One height for all controls keeps rows aligned.
+        style.spacing.interact_size.y = 30.0;
         style.spacing.button_padding = egui::vec2(10.0, 5.0);
         for (text_style, font) in &mut style.text_styles {
             font.size = match text_style {

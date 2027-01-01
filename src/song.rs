@@ -1,6 +1,8 @@
 //! Song model, the compact text notation for built-in songs, and MIDI file import.
 
+use crate::fingering;
 use crate::music;
+use crate::rhythm::{Groove, Meter};
 use anyhow::{bail, Context, Result};
 use midly::{MetaMessage, MidiMessage, Smf, Timing, TrackEventKind};
 use std::collections::HashMap;
@@ -25,33 +27,11 @@ pub struct Note {
     pub finger: Option<u8>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Meter {
-    /// Metronome pulses per bar.
-    pub pulses: u32,
-    /// Length of one pulse in quarter notes.
-    pub pulse_len: f64,
-}
-
-impl Meter {
-    pub const FOUR_FOUR: Self = Self {
-        pulses: 4,
-        pulse_len: 1.0,
-    };
-
-    pub fn bar_len(self) -> f64 {
-        f64::from(self.pulses) * self.pulse_len
-    }
-
-    pub fn label(self) -> String {
-        format!("{}/{}", self.pulses, (4.0 / self.pulse_len).round())
-    }
-}
-
 /// A part of a song that can be explained and practised on its own.
 #[derive(Clone, Debug)]
 pub struct Section {
     pub name: String,
+    /// May contain tone names in braces, see [`music::Names::text`].
     pub explanation: String,
     pub start: f64,
     pub end: f64,
@@ -59,11 +39,20 @@ pub struct Section {
 
 #[derive(Clone, Debug)]
 pub struct Song {
+    /// Title and intro may contain tone names in braces.
     pub title: String,
     pub intro: String,
     /// Quarter notes per minute.
     pub bpm: f64,
     pub meter: Meter,
+    /// Key signature: number of sharps, or flats if negative.
+    pub fifths: i32,
+    /// Center for spelling tones, see [`music::spell`]. Usually equals `fifths`.
+    pub spelling: i32,
+    /// Drum pattern that suits the song.
+    pub groove: Groove,
+    /// Show sheet music instead of falling notes by default.
+    pub prefers_sheet: bool,
     pub notes: Vec<Note>,
     pub sections: Vec<Section>,
 }
@@ -90,17 +79,19 @@ impl Song {
 /// Parses the compact notation used by the built-in songs.
 ///
 /// Tokens are `PITCH[+PITCH...][:BEATS[:FINGERS]]`, for example `C4`, `F#4:0.5:2` or
-/// `C4+E4+G4:4:135`. A dash is a rest. `|` is ignored and only helps reading.
-pub fn parse_voice(text: &str, hand: Hand) -> Result<Vec<Note>> {
+/// `C4+E4+G4:4:135`. Lengths may be fractions such as `2/3`. A dash is a rest. `|` is ignored and only helps reading.
+///
+/// Returns the notes and the total length including rests.
+pub fn parse_voice(text: &str, hand: Hand) -> Result<(Vec<Note>, f64)> {
     let mut notes = Vec::new();
     let mut start = 0.0;
     for token in text.split_whitespace().filter(|t| *t != "|") {
         let mut parts = token.split(':');
         let pitches = parts.next().unwrap_or_default();
         let duration: f64 = match parts.next() {
-            Some(beats) => beats
-                .parse()
-                .with_context(|| format!("bad duration in {token}"))?,
+            Some(beats) => {
+                parse_beats(beats).with_context(|| format!("bad duration in {token}"))?
+            }
             None => 1.0,
         };
         if !(duration.is_finite() && duration > 0.0) {
@@ -125,7 +116,30 @@ pub fn parse_voice(text: &str, hand: Hand) -> Result<Vec<Note>> {
         }
         start += duration;
     }
-    Ok(notes)
+    Ok((notes, start))
+}
+
+fn parse_beats(text: &str) -> Result<f64> {
+    Ok(match text.split_once('/') {
+        Some((top, bottom)) => top.parse::<f64>()? / bottom.parse::<f64>()?,
+        None => text.parse()?,
+    })
+}
+
+/// Lists the pitches of a voice together with their written accidental.
+pub fn written_accidentals(text: &str) -> Vec<(u8, i32)> {
+    text.split_whitespace()
+        .filter_map(|token| token.split(':').next())
+        .flat_map(|pitches| pitches.split('+'))
+        .filter_map(|name| {
+            let accidental = match name.chars().nth(1) {
+                Some('#') => 1,
+                Some('b') => -1,
+                _ => 0,
+            };
+            Some((parse_pitch(name).ok()?, accidental))
+        })
+        .collect()
 }
 
 /// Parses scientific pitch names such as `C4`, `F#3` or `Bb4`.
@@ -183,10 +197,7 @@ pub fn import_midi(title: &str, bytes: &[u8]) -> Result<Song> {
                 TrackEventKind::Meta(MetaMessage::TimeSignature(num, den, _, _))
                     if num > 0 && den <= 5 =>
                 {
-                    meter.get_or_insert(Meter {
-                        pulses: u32::from(num),
-                        pulse_len: 4.0 / f64::from(1u32 << den),
-                    });
+                    meter.get_or_insert(Meter::from_signature(u32::from(num), 1 << den));
                 }
                 // Channel 10 carries drums.
                 TrackEventKind::Midi { channel, message } if channel.as_int() != 9 => {
@@ -224,20 +235,28 @@ pub fn import_midi(title: &str, bytes: &[u8]) -> Result<Song> {
     }
     let mut notes = assign_hands(voices);
     notes.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.pitch.cmp(&b.pitch)));
+    fingering::suggest(&mut notes);
+    let fifths = music::estimate_key(notes.iter().map(|n| (n.pitch, n.duration)))
+        .map_or(0, |key| key.fifths);
 
     let mut song = Song {
         title: title.to_owned(),
         intro: String::new(),
         bpm: bpm.unwrap_or(120.0),
         meter: meter.unwrap_or(Meter::FOUR_FOUR),
+        fifths,
+        spelling: fifths,
+        groove: Groove::Click,
+        prefers_sheet: false,
         notes,
         sections: Vec::new(),
     };
     song.sections = split_into_sections(&song);
     song.intro = format!(
-        "Eigene MIDI-Datei im {}-Takt. {} Hände und Abschnitte sind automatisch zugeordnet.",
+        "Eigene MIDI-Datei im {}-Takt. {} Hände, Fingersatz und Abschnitte sind automatisch \
+         zugeordnet.",
         song.meter.label(),
-        describe(&song.notes)
+        describe(&song.notes, song.fifths)
     );
     Ok(song)
 }
@@ -274,7 +293,7 @@ fn split_into_sections(song: &Song) -> Vec<Section> {
             let notes: Vec<Note> = song.notes_in(start, end).cloned().collect();
             (!notes.is_empty()).then(|| Section {
                 name: format!("Takte {}–{}", first + 1, last),
-                explanation: describe(&notes),
+                explanation: describe(&notes, song.fifths),
                 start,
                 end,
             })
@@ -283,7 +302,12 @@ fn split_into_sections(song: &Song) -> Vec<Section> {
 }
 
 /// Describes a passage in plain German: key, range and the largest melodic jump.
-pub fn describe(notes: &[Note]) -> String {
+/// Tone names are in braces.
+pub fn describe(notes: &[Note], fifths: i32) -> String {
+    let names = music::Names {
+        notation: music::Notation::English,
+        fifths,
+    };
     let (Some(low), Some(high)) = (
         notes.iter().map(|n| n.pitch).min(),
         notes.iter().map(|n| n.pitch).max(),
@@ -291,12 +315,12 @@ pub fn describe(notes: &[Note]) -> String {
         return String::new();
     };
     let mut text = format!(
-        "Die Töne liegen zwischen {} und {}.",
-        music::note_name(low),
-        music::note_name(high)
+        "Die Töne liegen zwischen {{{}}} und {{{}}}.",
+        names.note(low),
+        names.note(high)
     );
     if let Some(key) = music::estimate_key(notes.iter().map(|n| (n.pitch, n.duration))) {
-        text.push_str(&format!(" Die Tonart ist vermutlich {key}."));
+        text.push_str(&format!(" Die Tonart ist vermutlich {}.", key.name));
     }
     let melody: Vec<&Note> = notes.iter().filter(|n| n.hand == Hand::Right).collect();
     let jump = melody
@@ -306,9 +330,9 @@ pub fn describe(notes: &[Note]) -> String {
     if let Some([from, to]) = jump {
         if from.pitch.abs_diff(to.pitch) > 2 {
             text.push_str(&format!(
-                " Größter Sprung der rechten Hand: {} nach {} ({}).",
-                music::note_name(from.pitch),
-                music::note_name(to.pitch),
+                " Größter Sprung der rechten Hand: {{{}}} nach {{{}}} ({}).",
+                names.note(from.pitch),
+                names.note(to.pitch),
                 music::interval_name(from.pitch, to.pitch)
             ));
         }
@@ -323,11 +347,14 @@ mod tests {
 
     #[test]
     fn parses_notes_chords_and_rests() {
-        let notes = parse_voice("C4:1:1 - F#4:0.5 | C4+E4+G4:4:135", Hand::Right).unwrap();
+        let (notes, _) = parse_voice("C4:1:1 - F#4:0.5 | C4+E4+G4:4:135", Hand::Right).unwrap();
         assert_eq!(notes.len(), 5);
         assert_eq!((notes[0].pitch, notes[0].finger), (60, Some(1)));
         assert_eq!((notes[1].pitch, notes[1].start), (66, 2.0));
         assert_eq!((notes[4].start, notes[4].finger), (2.5, Some(5)));
+        let (triplet, _) = parse_voice("C4:1/3 D4:2/3", Hand::Right).unwrap();
+        assert!((triplet[1].start - 1.0 / 3.0).abs() < 1e-9);
+        assert!(parse_voice("C4:1/0", Hand::Right).is_err());
         assert!(parse_voice("X4", Hand::Right).is_err());
         assert!(parse_voice("C4:0", Hand::Right).is_err());
     }

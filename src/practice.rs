@@ -3,8 +3,9 @@
 //! The engine knows nothing about clocks or devices. Callers pass the time in seconds
 //! since the run started, which keeps it independent of the input source.
 
-use crate::music;
-use crate::song::{Meter, Note, CHORD_EPSILON};
+use crate::music::Names;
+use crate::rhythm::Meter;
+use crate::song::{Note, CHORD_EPSILON};
 
 /// Notes this close to the beat count as exactly in time.
 pub const PERFECT_MS: f64 = 50.0;
@@ -51,7 +52,7 @@ impl Verdict {
         !matches!(self, Self::Wrong { .. })
     }
 
-    pub fn text(&self) -> String {
+    pub fn text(&self, names: Names) -> String {
         match self {
             Self::Correct => "Richtig".to_owned(),
             Self::Timed(ms) => timing_text(*ms),
@@ -60,21 +61,21 @@ impl Verdict {
                 expected: Some(expected),
             } if played % 12 == expected % 12 => format!(
                 "Richtiger Ton, falsche Oktave: {} statt {}",
-                music::note_name(*played),
-                music::note_name(*expected)
+                names.note(*played),
+                names.note(*expected)
             ),
             Self::Wrong {
                 played,
                 expected: Some(expected),
             } => format!(
                 "{} gespielt, erwartet war {}",
-                music::note_name(*played),
-                music::note_name(*expected)
+                names.note(*played),
+                names.note(*expected)
             ),
             Self::Wrong {
                 played,
                 expected: None,
-            } => format!("{} war hier nicht dran", music::note_name(*played)),
+            } => format!("{} war hier nicht dran", names.note(*played)),
         }
     }
 }
@@ -114,13 +115,15 @@ impl Summary {
     }
 
     /// One concrete recommendation for the next attempt.
-    pub fn advice(&self) -> String {
-        let trouble: Vec<String> = self.trouble.iter().map(|p| music::note_name(*p)).collect();
+    pub fn advice(&self, names: Names) -> String {
         if self.percent() < 80 && self.mean_ms.is_some() {
             return "Nimm das Tempo zurück oder üb den Abschnitt zuerst im Warte-Modus.".to_owned();
         }
-        if !trouble.is_empty() && self.percent() < 95 {
-            return format!("Achte besonders auf {}.", trouble.join(", "));
+        if !self.trouble.is_empty() && self.percent() < 95 {
+            return format!(
+                "Achte besonders auf {}.",
+                names.list(self.trouble.iter().copied())
+            );
         }
         match (self.mean_ms, self.spread_ms) {
             (Some(mean), _) if mean < -PERFECT_MS => {
@@ -203,12 +206,15 @@ impl Practice {
         }
     }
 
-    /// Time and accent of a metronome pulse, counted from the first count-in click.
-    pub fn pulse(&self, index: u32) -> Option<(f64, bool)> {
-        let time = f64::from(index) * self.meter.pulse_len * self.seconds_per_beat;
-        let beat = self.beat_at(time);
-        // Sections start on bar lines, so the accent follows from the pulse count.
-        (beat < self.end_beat - 1e-6).then_some((time, index.is_multiple_of(self.meter.pulses)))
+    /// Start time of a bar counted from the count-in, None after the end.
+    pub fn bar_time(&self, index: u32) -> Option<f64> {
+        let time = f64::from(index) * self.meter.bar_len() * self.seconds_per_beat;
+        // Sections start on bar lines, so bars and the passage stay aligned.
+        (self.beat_at(time) < self.end_beat - 1e-6).then_some(time)
+    }
+
+    pub fn seconds_per_beat(&self) -> f64 {
+        self.seconds_per_beat
     }
 
     /// Largest accepted deviation, narrower at fast tempos so neighbours stay apart.
@@ -355,12 +361,6 @@ impl Practice {
     }
 }
 
-/// Offset in milliseconds from the nearest half pulse, for free play with the metronome.
-pub fn grid_offset_ms(time: f64, pulse_seconds: f64) -> f64 {
-    let grid = pulse_seconds / 2.0;
-    (time - (time / grid).round() * grid) * 1000.0
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,7 +368,7 @@ mod tests {
 
     /// 60 bpm, so one beat is one second and the count-in lasts four seconds.
     fn practice(mode: Mode, text: &str) -> Practice {
-        let notes = parse_voice(text, Hand::Right).unwrap();
+        let (notes, _) = parse_voice(text, Hand::Right).unwrap();
         let end = notes
             .iter()
             .map(|n| n.start + n.duration)
@@ -434,17 +434,11 @@ mod tests {
     }
 
     #[test]
-    fn metronome_counts_in_and_stops_at_the_end() {
+    fn bars_cover_count_in_and_passage() {
         let p = practice(Mode::Tempo, "C4:4");
-        assert_eq!(p.pulse(0), Some((0.0, true)));
-        assert_eq!(p.pulse(5), Some((5.0, false)));
-        assert_eq!(p.pulse(8), None);
-    }
-
-    #[test]
-    fn grid_offset_is_signed() {
-        assert!((grid_offset_ms(1.03, 1.0) - 30.0).abs() < 1e-6);
-        assert!((grid_offset_ms(1.46, 1.0) + 40.0).abs() < 1e-6);
+        assert_eq!(p.bar_time(0), Some(0.0));
+        assert_eq!(p.bar_time(1), Some(4.0));
+        assert_eq!(p.bar_time(2), None);
     }
 
     #[test]
@@ -453,6 +447,6 @@ mod tests {
             played: 72,
             expected: Some(60),
         };
-        assert!(verdict.text().contains("Oktave"));
+        assert!(verdict.text(Names::default()).contains("Oktave"));
     }
 }

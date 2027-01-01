@@ -1,17 +1,181 @@
-//! Music theory helpers: German note names, intervals, chords and key detection.
+//! Music theory helpers: spelling, note names, intervals, chords and key detection.
+//!
+//! Internally tones are written in international notation. Texts that mention tones mark
+//! them with braces, such as `{Bb}` or `{A minor}`, and [`Names::text`] turns them into the
+//! notation chosen by the user.
 
-const NAMES: [&str; 12] = [
-    "C", "Cis", "D", "Dis", "E", "F", "Fis", "G", "Gis", "A", "B", "H",
-];
+use serde::{Deserialize, Serialize};
 
-/// German name of a pitch class (0 = C). Note that "B" is B flat and "H" is B natural.
-pub fn class_name(pitch: u8) -> &'static str {
-    NAMES[usize::from(pitch % 12)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Notation {
+    /// C D E F G A H, with "B" for B flat.
+    #[default]
+    German,
+    /// C D E F G A B, with "Bb" for B flat.
+    English,
 }
 
-/// German note name with octave number, where C4 is middle C (MIDI 60).
-pub fn note_name(pitch: u8) -> String {
-    format!("{}{}", class_name(pitch), i32::from(pitch) / 12 - 1)
+const LETTERS: [char; 7] = ['C', 'D', 'E', 'F', 'G', 'A', 'B'];
+const LETTER_PITCH: [i32; 7] = [0, 2, 4, 5, 7, 9, 11];
+
+/// A written note: its diatonic position plus an accidental.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Spelled {
+    /// Letter steps above C0, so C4 is 28.
+    pub step: i32,
+    /// -1 is flat, 1 is sharp.
+    pub accidental: i32,
+}
+
+impl Spelled {
+    pub fn pitch(self) -> Option<u8> {
+        let base = LETTER_PITCH[self.letter()];
+        u8::try_from((self.octave() + 1) * 12 + base + self.accidental)
+            .ok()
+            .filter(|p| *p < 128)
+    }
+
+    /// Index into C D E F G A B.
+    pub fn letter(self) -> usize {
+        self.step.rem_euclid(7) as usize
+    }
+
+    pub fn octave(self) -> i32 {
+        self.step.div_euclid(7)
+    }
+}
+
+/// Spells a pitch in a key. `fifths` is usually the key signature: positive for sharps.
+/// Higher values prefer sharps for tones outside the key.
+pub fn spell(pitch: u8, fifths: i32) -> Spelled {
+    let class = i32::from(pitch % 12);
+    // Positions on the line of fifths (F = -1, C = 0, G = 1 ...) that fit the key,
+    // from the minor third up to the raised seventh of the relative minor.
+    let tonal = (fifths - 3..=fifths + 8)
+        .find(|t| (t * 7).rem_euclid(12) == class)
+        .unwrap_or_default();
+    let accidental = (tonal + 1).div_euclid(7);
+    let letter = [3, 0, 4, 1, 5, 2, 6][(tonal + 1).rem_euclid(7) as usize];
+    let octave = (i32::from(pitch) - accidental).div_euclid(12) - 1;
+    Spelled {
+        step: octave * 7 + letter,
+        accidental,
+    }
+}
+
+/// Accidental that the key signature puts on a letter (index into C D E F G A B).
+pub fn signature_accidental(letter: usize, fifths: i32) -> i32 {
+    // Position of the unaltered letter on the line of fifths.
+    let natural = [0, 2, 4, -1, 1, 3, 5][letter];
+    if natural < fifths - 1 {
+        1
+    } else if natural > fifths + 5 {
+        -1
+    } else {
+        0
+    }
+}
+
+/// International name without octave, for use inside braces.
+pub fn symbol(pitch: u8, fifths: i32) -> String {
+    let spelled = spell(pitch, fifths);
+    let mark = if spelled.accidental < 0 { "b" } else { "#" };
+    format!(
+        "{}{}",
+        LETTERS[spelled.letter()],
+        mark.repeat(spelled.accidental.unsigned_abs() as usize)
+    )
+}
+
+/// Renders tones in the user's notation, spelled for a key.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Names {
+    pub notation: Notation,
+    pub fifths: i32,
+}
+
+impl Names {
+    /// Name without octave, such as "Fis" or "F#".
+    pub fn class(self, pitch: u8) -> String {
+        self.symbol(&symbol(pitch, self.fifths))
+    }
+
+    /// Name with octave number, where C4 is middle C (MIDI 60).
+    pub fn note(self, pitch: u8) -> String {
+        let octave = spell(pitch, self.fifths).octave();
+        format!("{}{octave}", self.class(pitch))
+    }
+
+    pub fn spelled(self, note: Spelled) -> String {
+        let mark = if note.accidental < 0 { "b" } else { "#" };
+        let marks = mark.repeat(note.accidental.unsigned_abs() as usize);
+        self.symbol(&format!("{}{marks}", LETTERS[note.letter()])) + &note.octave().to_string()
+    }
+
+    /// Names of all pitches, separated by commas.
+    pub fn list(self, pitches: impl IntoIterator<Item = u8>) -> String {
+        let names: Vec<String> = pitches.into_iter().map(|p| self.note(p)).collect();
+        names.join(", ")
+    }
+
+    pub fn chord(self, pitches: &[u8]) -> Option<String> {
+        chord_template(pitches, self.fifths).map(|t| self.text(&t))
+    }
+
+    /// Replaces every `{...}` in a text by the name in the user's notation.
+    pub fn text(self, template: &str) -> String {
+        let mut out = String::with_capacity(template.len());
+        let mut rest = template;
+        while let Some((before, after)) = rest.split_once('{') {
+            out.push_str(before);
+            let Some((symbol, tail)) = after.split_once('}') else {
+                rest = after;
+                break;
+            };
+            out.push_str(&self.symbol(symbol));
+            rest = tail;
+        }
+        out + rest
+    }
+
+    /// Translates `F#`, `F#4`, `C major`, `A minor` or a chord symbol such as `Bb7`.
+    fn symbol(self, symbol: &str) -> String {
+        if let Some(root) = symbol.strip_suffix(" major") {
+            return match self.notation {
+                Notation::German => format!("{}-Dur", self.symbol(root)),
+                Notation::English => symbol.to_owned(),
+            };
+        }
+        if let Some(root) = symbol.strip_suffix(" minor") {
+            return match self.notation {
+                Notation::German => format!("{}-Moll", self.symbol(root).to_lowercase()),
+                Notation::English => symbol.to_owned(),
+            };
+        }
+        if self.notation == Notation::English {
+            return symbol.to_owned();
+        }
+        let mut chars = symbol.chars();
+        let Some(letter) = chars.next() else {
+            return String::new();
+        };
+        let tail = chars.as_str();
+        let suffix = tail.trim_start_matches(['#', 'b']);
+        let name = match (letter, &tail[..tail.len() - suffix.len()]) {
+            ('B', "") => "H".to_owned(),
+            ('B', "b") => "B".to_owned(),
+            ('B', "bb") => "Heses".to_owned(),
+            ('B', sharps) => format!("H{}", "is".repeat(sharps.len())),
+            ('E' | 'A', flats) if flats.starts_with('b') => {
+                format!("{letter}s{}", "es".repeat(flats.len() - 1))
+            }
+            (_, flats) if flats.starts_with('b') => {
+                format!("{letter}{}", "es".repeat(flats.len()))
+            }
+            (_, sharps) => format!("{letter}{}", "is".repeat(sharps.len())),
+        };
+        name + suffix
+    }
 }
 
 pub fn is_black(pitch: u8) -> bool {
@@ -40,18 +204,20 @@ pub fn interval_name(a: u8, b: u8) -> String {
     name.to_owned()
 }
 
-/// Recognises common chords from the currently held pitches.
-pub fn chord_name(pitches: &[u8]) -> Option<String> {
-    const SHAPES: [(&[u8], &str); 11] = [
-        (&[0, 4, 7], "-Dur"),
-        (&[0, 3, 7], "-Moll"),
-        (&[0, 3, 6], " vermindert"),
-        (&[0, 4, 8], " übermäßig"),
+/// Recognises common chords. The result contains braces for [`Names::text`].
+pub fn chord_template(pitches: &[u8], fifths: i32) -> Option<String> {
+    const SHAPES: [(&[u8], &str); 13] = [
+        (&[0, 4, 7], " major"),
+        (&[0, 3, 7], " minor"),
+        (&[0, 3, 6], "dim"),
+        (&[0, 4, 8], "aug"),
         (&[0, 4, 7, 10], "7"),
         (&[0, 4, 7, 11], "maj7"),
         (&[0, 3, 7, 10], "m7"),
         (&[0, 3, 6, 9], "dim7"),
         (&[0, 3, 6, 10], "m7b5"),
+        (&[0, 2, 4, 7, 10], "9"),
+        (&[0, 4, 7, 9], "6"),
         (&[0, 5, 7], "sus4"),
         (&[0, 2, 7], "sus2"),
     ];
@@ -66,24 +232,26 @@ pub fn chord_name(pitches: &[u8]) -> Option<String> {
         let mut shape: Vec<u8> = classes.iter().map(|c| (c + 12 - root) % 12).collect();
         shape.sort_unstable();
         if let Some((_, suffix)) = SHAPES.iter().find(|(s, _)| *s == shape.as_slice()) {
-            let root_name = if *suffix == "-Moll" {
-                class_name(root).to_lowercase()
-            } else {
-                class_name(root).to_owned()
-            };
             let inversion = if root == bass {
                 String::new()
             } else {
-                format!(" mit {} im Bass", class_name(bass))
+                format!(" mit {{{}}} im Bass", symbol(bass, fifths))
             };
-            return Some(format!("{root_name}{suffix}{inversion}"));
+            return Some(format!("{{{}{suffix}}}{inversion}", symbol(root, fifths)));
         }
     }
     None
 }
 
+/// A key with its signature and a name in braces.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Key {
+    pub fifths: i32,
+    pub name: String,
+}
+
 /// Estimates the key from `(pitch, duration)` pairs with the Krumhansl-Kessler profiles.
-pub fn estimate_key(notes: impl Iterator<Item = (u8, f64)>) -> Option<String> {
+pub fn estimate_key(notes: impl Iterator<Item = (u8, f64)>) -> Option<Key> {
     const MAJOR: [f64; 12] = [
         6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88,
     ];
@@ -98,23 +266,25 @@ pub fn estimate_key(notes: impl Iterator<Item = (u8, f64)>) -> Option<String> {
     if weights.iter().filter(|w| **w > 0.0).count() < 3 {
         return None;
     }
-    let mut best: Option<(f64, String)> = None;
+    let mut best = (f64::NEG_INFINITY, 0u8, true);
     for root in 0..12u8 {
         for (profile, is_major) in [(&MAJOR, true), (&MINOR, false)] {
             let rotated: [f64; 12] =
                 std::array::from_fn(|class| profile[(class + 12 - usize::from(root)) % 12]);
             let score = correlation(&weights, &rotated);
-            if best.as_ref().is_none_or(|(s, _)| score > *s) {
-                let name = if is_major {
-                    format!("{}-Dur", class_name(root))
-                } else {
-                    format!("{}-Moll", class_name(root).to_lowercase())
-                };
-                best = Some((score, name));
+            if score > best.0 {
+                best = (score, root, is_major);
             }
         }
     }
-    best.map(|(_, name)| name)
+    let (_, root, is_major) = best;
+    let major_root = if is_major { root } else { (root + 3) % 12 };
+    let fifths = (i32::from(major_root) * 7 + 5).rem_euclid(12) - 5;
+    let mode = if is_major { "major" } else { "minor" };
+    Some(Key {
+        fifths,
+        name: format!("{{{} {mode}}}", symbol(root, fifths)),
+    })
 }
 
 fn correlation(a: &[f64; 12], b: &[f64; 12]) -> f64 {
@@ -137,35 +307,99 @@ fn correlation(a: &[f64; 12], b: &[f64; 12]) -> f64 {
 mod tests {
     use super::*;
 
+    const GERMAN: Names = Names {
+        notation: Notation::German,
+        fifths: 0,
+    };
+    const ENGLISH: Names = Names {
+        notation: Notation::English,
+        fifths: 0,
+    };
+
     #[test]
-    fn german_note_names() {
-        assert_eq!(note_name(60), "C4");
-        assert_eq!(note_name(71), "H4");
-        assert_eq!(note_name(70), "B4");
-        assert_eq!(note_name(21), "A0");
+    fn names_in_both_notations() {
+        assert_eq!(GERMAN.note(60), "C4");
+        assert_eq!(
+            (GERMAN.note(71), ENGLISH.note(71)),
+            ("H4".into(), "B4".into())
+        );
+        assert_eq!(
+            (GERMAN.note(70), ENGLISH.note(70)),
+            ("B4".into(), "Bb4".into())
+        );
+        assert_eq!(
+            (GERMAN.class(66), ENGLISH.class(66)),
+            ("Fis".into(), "F#".into())
+        );
+    }
+
+    #[test]
+    fn spelling_follows_the_key() {
+        let names = |fifths| Names { fifths, ..GERMAN };
+        assert_eq!(names(-4).note(68), "As4");
+        assert_eq!(names(-3).note(63), "Es4");
+        assert_eq!(names(-5).class(61), "Des");
+        assert_eq!(names(4).class(68), "Gis");
+        // E sharp in F sharp major and C flat in E flat minor.
+        assert_eq!(names(6).class(65), "Eis");
+        assert_eq!(names(-6).note(71), "Ces5");
+        // Raised seventh of A minor.
+        assert_eq!(names(0).class(68), "Gis");
+    }
+
+    #[test]
+    fn spelling_keeps_the_pitch() {
+        for fifths in -6..=6 {
+            for pitch in 21..=108 {
+                assert_eq!(spell(pitch, fifths).pitch(), Some(pitch));
+            }
+        }
+    }
+
+    #[test]
+    fn key_signatures() {
+        let marked = |fifths| -> String {
+            (0..7)
+                .filter(|l| signature_accidental(*l, fifths) != 0)
+                .map(|l| LETTERS[l])
+                .collect()
+        };
+        assert_eq!(marked(0), "");
+        assert_eq!(marked(2), "CF");
+        assert_eq!(marked(-3), "EAB");
+        assert_eq!(signature_accidental(6, -1), -1);
+    }
+
+    #[test]
+    fn translates_texts() {
+        let text = "{B} {Bb} {A minor} {Bm7} {Eb4}";
+        assert_eq!(GERMAN.text(text), "H B a-Moll Hm7 Es4");
+        assert_eq!(ENGLISH.text(text), "B Bb A minor Bm7 Eb4");
     }
 
     #[test]
     fn recognises_chords_and_inversions() {
-        assert_eq!(chord_name(&[60, 64, 67]).as_deref(), Some("C-Dur"));
-        assert_eq!(chord_name(&[57, 60, 64]).as_deref(), Some("a-Moll"));
+        assert_eq!(GERMAN.chord(&[60, 64, 67]).as_deref(), Some("C-Dur"));
+        assert_eq!(GERMAN.chord(&[57, 60, 64]).as_deref(), Some("a-Moll"));
+        assert_eq!(ENGLISH.chord(&[57, 60, 64]).as_deref(), Some("A minor"));
         assert_eq!(
-            chord_name(&[64, 67, 72]).as_deref(),
+            GERMAN.chord(&[64, 67, 72]).as_deref(),
             Some("C-Dur mit E im Bass")
         );
-        assert_eq!(chord_name(&[55, 59, 62, 65]).as_deref(), Some("G7"));
-        assert_eq!(chord_name(&[60, 61, 62]), None);
-        assert_eq!(chord_name(&[]), None);
+        assert_eq!(GERMAN.chord(&[55, 59, 62, 65]).as_deref(), Some("G7"));
+        assert_eq!(GERMAN.chord(&[60, 61, 62]), None);
+        assert_eq!(GERMAN.chord(&[]), None);
     }
 
     #[test]
     fn estimates_major_and_minor_keys() {
-        let c_major = [60, 62, 64, 65, 67, 64, 60, 67, 60];
-        let key = estimate_key(c_major.iter().map(|p| (*p, 1.0)));
-        assert_eq!(key.as_deref(), Some("C-Dur"));
-        let a_minor = [57, 59, 60, 62, 64, 68, 69, 64, 60, 57, 57];
-        let key = estimate_key(a_minor.iter().map(|p| (*p, 1.0)));
-        assert_eq!(key.as_deref(), Some("a-Moll"));
-        assert_eq!(estimate_key([(60, 1.0)].into_iter()), None);
+        let key = |pitches: &[u8]| estimate_key(pitches.iter().map(|p| (*p, 1.0)));
+        let c_major = key(&[60, 62, 64, 65, 67, 64, 60, 67, 60]).unwrap();
+        assert_eq!((c_major.fifths, c_major.name.as_str()), (0, "{C major}"));
+        let a_minor = key(&[57, 59, 60, 62, 64, 68, 69, 64, 60, 57, 57]).unwrap();
+        assert_eq!((a_minor.fifths, a_minor.name.as_str()), (0, "{A minor}"));
+        let f_major = key(&[65, 67, 69, 70, 72, 69, 65, 72, 65]).unwrap();
+        assert_eq!((f_major.fifths, f_major.name.as_str()), (-1, "{F major}"));
+        assert_eq!(key(&[60]), None);
     }
 }

@@ -1,13 +1,17 @@
 //! Drawing of the falling notes, the piano keyboard and the timing meter.
 
-use crate::music;
+use crate::music::{self, Names};
 use crate::practice::{State, Target, PERFECT_MS};
-use crate::song::{Hand, Meter};
+use crate::reading::Question;
+use crate::rhythm::Meter;
+use crate::sheet::{self, SheetView};
+use crate::song::Hand;
 use crate::theme;
 use egui::{
     pos2, vec2, Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Sense, Stroke,
     StrokeKind, Ui,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 
@@ -74,17 +78,53 @@ pub fn key_range(pitches: impl Iterator<Item = u8>) -> RangeInclusive<u8> {
     low.max(21)..=high.min(108)
 }
 
+/// Which keys show their name.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KeyLabels {
+    #[default]
+    All,
+    OnlyC,
+    Hidden,
+}
+
+/// What is shown above the keyboard.
+pub enum Lane<'a> {
+    Falling {
+        /// Song position in beats.
+        position: f64,
+    },
+    Sheet {
+        position: f64,
+        show_names: bool,
+    },
+    Question(Question),
+    Metronome(BeatDisplay),
+    Hint(&'a str),
+}
+
+/// Current state of the running metronome.
+pub struct BeatDisplay {
+    pub meter: Meter,
+    /// Current pulse, None while stopped.
+    pub pulse: Option<u32>,
+    pub bpm: u32,
+    pub silent: bool,
+}
+
 pub struct StageView<'a> {
+    pub lane: Lane<'a>,
     pub range: RangeInclusive<u8>,
     pub held: &'a BTreeMap<u8, bool>,
     pub targets: &'a [Target],
     /// Pitches to highlight as the next keys to press.
     pub next: Vec<(u8, Hand)>,
-    /// Song position in beats, None in free play.
-    pub position: Option<f64>,
     pub meter: Meter,
+    pub start_beat: f64,
     pub end_beat: f64,
-    pub empty_hint: &'a str,
+    /// Key signature for sheet music.
+    pub fifths: i32,
+    pub names: Names,
+    pub labels: KeyLabels,
 }
 
 impl StageView<'_> {
@@ -100,7 +140,36 @@ impl StageView<'_> {
         let keys = Keys::new(self.range.clone(), rect);
 
         painter.rect_filled(lane, CornerRadius::ZERO, theme::STAGE);
-        self.draw_lane(&painter.with_clip_rect(lane), lane, &keys);
+        let clipped = painter.with_clip_rect(lane);
+        match &self.lane {
+            Lane::Falling { position } => self.draw_falling(&clipped, lane, &keys, *position),
+            Lane::Sheet {
+                position,
+                show_names,
+            } => SheetView {
+                targets: self.targets,
+                position: *position,
+                start_beat: self.start_beat,
+                end_beat: self.end_beat,
+                meter: self.meter,
+                fifths: self.fifths,
+                names: self.names,
+                show_names: *show_names,
+                next: &self.next,
+            }
+            .draw(&clipped, lane),
+            Lane::Question(question) => sheet::draw_question(&clipped, lane, *question),
+            Lane::Metronome(display) => draw_beats(&clipped, lane, display),
+            Lane::Hint(text) => {
+                clipped.text(
+                    lane.center(),
+                    Align2::CENTER_CENTER,
+                    text,
+                    FontId::proportional(18.0),
+                    theme::MUTED,
+                );
+            }
+        }
         self.draw_keyboard(&painter, keyboard, &keys);
 
         let pointer = response
@@ -110,47 +179,14 @@ impl StageView<'_> {
         key_at(pointer, keyboard, &keys)
     }
 
-    fn draw_lane(&self, painter: &Painter, lane: Rect, keys: &Keys) {
+    fn draw_falling(&self, painter: &Painter, lane: Rect, keys: &Keys, position: f64) {
         for pitch in self.range.clone().filter(|p| p % 12 == 0) {
             let x = keys.span(pitch).0;
             painter.vline(x, lane.y_range(), Stroke::new(1.0_f32, theme::LINE));
         }
-        let Some(position) = self.position else {
-            painter.text(
-                lane.center(),
-                Align2::CENTER_CENTER,
-                self.empty_hint,
-                FontId::proportional(18.0),
-                theme::MUTED,
-            );
-            return;
-        };
         let scale = lane.height() / VISIBLE_BEATS as f32;
         let y_of = |beat: f64| lane.bottom() - (beat - position) as f32 * scale;
-
-        let pulse = self.meter.pulse_len;
-        let first = (position / pulse).ceil() as i64;
-        let last = ((position + VISIBLE_BEATS).min(self.end_beat) / pulse).floor() as i64;
-        for index in first..=last {
-            let is_bar = index.rem_euclid(i64::from(self.meter.pulses)) == 0;
-            let y = y_of(index as f64 * pulse);
-            let color = if is_bar {
-                theme::MUTED.gamma_multiply(0.6)
-            } else {
-                theme::LINE.gamma_multiply(0.7)
-            };
-            painter.hline(lane.x_range(), y, Stroke::new(1.0_f32, color));
-            if is_bar && index >= 0 && (index as f64 * pulse) < self.end_beat {
-                let bar = index / i64::from(self.meter.pulses) + 1;
-                painter.text(
-                    pos2(lane.left() + 6.0, y - 2.0),
-                    Align2::LEFT_BOTTOM,
-                    format!("Takt {bar}"),
-                    FontId::proportional(12.0),
-                    theme::MUTED,
-                );
-            }
-        }
+        self.draw_grid(painter, lane, position, y_of);
 
         for target in self.targets {
             let note = &target.note;
@@ -168,27 +204,64 @@ impl StageView<'_> {
                 State::Missed => theme::BAD,
             };
             painter.rect_filled(bar, CornerRadius::same(4), color);
+            let name = self.names.class(note.pitch);
             let label = match note.finger {
-                Some(finger) if width > 34.0 => {
-                    format!("{}  {finger}", music::class_name(note.pitch))
-                }
-                _ => music::class_name(note.pitch).to_owned(),
+                Some(finger) if width > 34.0 => format!("{name}  {finger}"),
+                _ => name,
             };
-            if bar.height() > 16.0 && width > 18.0 {
+            if let Some(finger) = note.finger.filter(|_| width <= 34.0 && bar.height() > 32.0) {
+                // Narrow notes show the finger above the name.
                 painter.text(
-                    pos2(bar.center().x, bar.bottom() - 3.0),
+                    pos2(bar.center().x, bar.bottom() - 17.0),
+                    Align2::CENTER_BOTTOM,
+                    finger,
+                    FontId::proportional(12.0),
+                    theme::INK,
+                );
+            }
+            if bar.height() > 15.0 && width > 15.0 {
+                let size = if width > 26.0 { 14.0 } else { 11.0 };
+                painter.text(
+                    pos2(bar.center().x, bar.bottom() - 2.0),
                     Align2::CENTER_BOTTOM,
                     label,
-                    FontId::proportional(14.0),
+                    FontId::proportional(size),
                     theme::INK,
                 );
             }
         }
     }
 
+    /// Bar and beat lines behind the falling notes.
+    fn draw_grid(&self, painter: &Painter, lane: Rect, position: f64, y_of: impl Fn(f64) -> f32) {
+        let pulse = self.meter.pulse_len;
+        let first = (position / pulse).ceil() as i64;
+        let last = ((position + VISIBLE_BEATS).min(self.end_beat) / pulse).floor() as i64;
+        for index in first..=last {
+            let is_bar = index.rem_euclid(i64::from(self.meter.pulses)) == 0;
+            let beat = index as f64 * pulse;
+            let y = y_of(beat);
+            let color = if is_bar {
+                theme::MUTED.gamma_multiply(0.6)
+            } else {
+                theme::LINE.gamma_multiply(0.7)
+            };
+            painter.hline(lane.x_range(), y, Stroke::new(1.0_f32, color));
+            if is_bar && index >= 0 && beat < self.end_beat {
+                let bar = index / i64::from(self.meter.pulses) + 1;
+                painter.text(
+                    pos2(lane.left() + 6.0, y - 2.0),
+                    Align2::LEFT_BOTTOM,
+                    format!("Takt {bar}"),
+                    FontId::proportional(12.0),
+                    theme::MUTED,
+                );
+            }
+        }
+    }
+
     fn draw_keyboard(&self, painter: &Painter, rect: Rect, keys: &Keys) {
-        let order = [false, true];
-        for black in order {
+        for black in [false, true] {
             for pitch in self.range.clone().filter(|p| music::is_black(*p) == black) {
                 let (x, width) = keys.span(pitch);
                 let height = if black {
@@ -218,27 +291,74 @@ impl StageView<'_> {
             se: 4,
         };
         painter.rect_filled(key, radius, fill);
-        painter.rect_stroke(
-            key,
-            radius,
-            Stroke::new(1.0_f32, theme::INK),
-            StrokeKind::Inside,
+        let border = Stroke::new(1.0_f32, theme::INK);
+        painter.rect_stroke(key, radius, border, StrokeKind::Inside);
+
+        // White keys keep their plain name in every key signature.
+        let names = Names {
+            fifths: 0,
+            ..self.names
+        };
+        let is_c = pitch.is_multiple_of(12);
+        let (label, size) = match self.labels {
+            _ if black => return,
+            // C stays readable even on narrow keys.
+            KeyLabels::All | KeyLabels::OnlyC if is_c => (
+                names.note(pitch),
+                if key.width() > 20.0 { 13.0 } else { 9.0 },
+            ),
+            KeyLabels::All if key.width() > 15.0 => (names.class(pitch), 13.0),
+            _ => return,
+        };
+        painter.text(
+            pos2(key.center().x, key.bottom() - 6.0),
+            Align2::CENTER_BOTTOM,
+            label,
+            FontId::proportional(size),
+            theme::INK,
         );
-        if !black && key.width() > 15.0 {
-            let label = if pitch.is_multiple_of(12) {
-                music::note_name(pitch)
-            } else {
-                music::class_name(pitch).to_owned()
-            };
-            painter.text(
-                pos2(key.center().x, key.bottom() - 6.0),
-                Align2::CENTER_BOTTOM,
-                label,
-                FontId::proportional(13.0),
-                theme::INK,
-            );
-        }
     }
+}
+
+/// Shows the pulses of a bar as circles and the tempo below.
+fn draw_beats(painter: &Painter, rect: Rect, display: &BeatDisplay) {
+    let count = display.meter.pulses;
+    let spacing = (rect.width() / (count as f32 + 1.0)).min(110.0);
+    let radius = (spacing * 0.3).min(rect.height() * 0.14);
+    let left = rect.center().x - spacing * (count as f32 - 1.0) / 2.0;
+    let y = rect.top() + rect.height() * 0.38;
+    for pulse in 0..count {
+        let center = pos2(left + pulse as f32 * spacing, y);
+        let strong = display.meter.starts_group(pulse);
+        let size = if strong { radius } else { radius * 0.72 };
+        let active = display.pulse == Some(pulse);
+        let color = match (active, pulse) {
+            (true, _) if display.silent => theme::MUTED,
+            (true, 0) => theme::RIGHT_HAND,
+            (true, _) => theme::GOOD,
+            (false, _) => theme::RAISED,
+        };
+        painter.circle_filled(center, size, color);
+        painter.text(
+            center,
+            Align2::CENTER_CENTER,
+            pulse + 1,
+            FontId::proportional(size * 0.9),
+            if active { theme::INK } else { theme::MUTED },
+        );
+    }
+    let tempo = if display.silent {
+        "Stiller Takt, zähl weiter".to_owned()
+    } else {
+        format!("{} Viertel pro Minute", display.bpm)
+    };
+    painter.text(
+        pos2(rect.center().x, y + radius + 44.0),
+        Align2::CENTER_CENTER,
+        tempo,
+        FontId::proportional(22.0),
+        theme::TEXT,
+    );
 }
 
 fn key_at(pointer: Pos2, keyboard: Rect, keys: &Keys) -> Option<u8> {
