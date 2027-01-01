@@ -301,18 +301,24 @@ impl Practice {
     }
 
     /// Marks notes as missed once their time has passed.
-    pub fn advance(&mut self, time: f64) {
+    /// Returns pitch and due time of the newly missed notes.
+    pub fn advance(&mut self, time: f64) -> Vec<(u8, f64)> {
+        let mut missed = Vec::new();
         if self.mode != Mode::Tempo {
-            return;
+            return missed;
         }
         let window = self.window();
         for index in 0..self.targets.len() {
             let target = &self.targets[index];
-            if target.state == State::Pending && time > self.time_of(target.note.start) + window {
-                self.mistakes.push(target.note.pitch);
+            let due = self.time_of(target.note.start);
+            if target.state == State::Pending && time > due + window {
+                let pitch = target.note.pitch;
+                missed.push((pitch, due));
+                self.mistakes.push(pitch);
                 self.targets[index].state = State::Missed;
             }
         }
+        missed
     }
 
     pub fn is_finished(&self, time: f64) -> bool {

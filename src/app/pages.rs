@@ -2,9 +2,10 @@
 
 use super::view::{clock, muted, percent_color, section_title};
 use super::{HandFilter, MiditierenApp, Page};
+use crate::analysis::Tolerance;
 use crate::lessons::Category;
 use crate::music::Names;
-use crate::practice::Mode;
+use crate::practice::{timing_text, Mode};
 use crate::reading::{ClefChoice, Level, Trainer};
 use crate::rhythm::{Groove, Meter, Metronome, Subdivision};
 use crate::scales::{Hands, Pattern, ScaleKind, ScaleSetup};
@@ -313,6 +314,7 @@ impl MiditierenApp {
             let label = format!("Schlagzeug: {}", song.groove.label());
             ui.checkbox(&mut self.saved.use_groove, label);
         }
+        self.auto_record_option(ui);
         let plain = song.groove == Groove::Click || !self.saved.use_groove;
         if plain && song.meter.pulse_len >= 1.0 {
             let value = &mut self.saved.practice_subdivision;
@@ -320,6 +322,14 @@ impl MiditierenApp {
                 s.label().to_owned()
             });
         }
+    }
+
+    fn auto_record_option(&mut self, ui: &mut Ui) {
+        ui.checkbox(&mut self.saved.auto_record, "Mitschneiden")
+            .on_hover_text(
+                "Nimmt jeden Durchgang automatisch auf. Danach siehst du, wie viele Töne du genau \
+                 auf dem Takt getroffen hast.",
+            );
     }
 
     fn reading_header(&mut self, ui: &mut Ui) {
@@ -462,6 +472,7 @@ impl MiditierenApp {
             {
                 self.tap_tempo(Instant::now());
             }
+            self.auto_record_option(ui);
         });
         let before = self.saved.metronome.clone();
         ui.horizontal_wrapped(|ui| {
@@ -502,7 +513,8 @@ impl MiditierenApp {
     fn record_header(&mut self, ui: &mut Ui) {
         ui.heading("Spielen & Aufnehmen");
         ui.label(muted(
-            "Spiel frei und nimm dich mit dem Knopf oben rechts auf. Ungespeicherte Aufnahmen \
+            "Spiel frei und nimm dich mit dem Knopf oben rechts auf. Läuft dabei das Metronom oder \
+             ein Stück im Modus \"Im Takt\", gibt es eine Taktanalyse. Ungespeicherte Aufnahmen \
              gehen beim Schließen der App verloren.",
         ));
         self.metronome_basics(ui);
@@ -511,12 +523,87 @@ impl MiditierenApp {
         }
         ui.separator();
         ScrollArea::vertical()
-            .max_height(170.0)
+            .max_height(132.0)
             .show(ui, |ui| self.take_list(ui));
+        self.analysis_header(ui);
+    }
+
+    fn analysis_header(&mut self, ui: &mut Ui) {
+        let Some((_, take)) = self.analysed_take() else {
+            return;
+        };
+        let Some(analysis) = &take.analysis else {
+            return;
+        };
+        let names = Names {
+            notation: self.saved.notation,
+            fifths: analysis.spelling,
+        };
+        let title = format!("Taktanalyse: {}", take.name);
+        let context = names.text(&analysis.context);
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(title).strong());
+            ui.label(muted(context));
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Wertung");
+            for option in Tolerance::ALL {
+                ui.selectable_value(&mut self.saved.tolerance, option, option.label());
+            }
+            if ui.button("Analyse schließen").clicked() {
+                self.analysed = None;
+            }
+        });
+    }
+
+    pub(super) fn analysis_feedback(&self, ui: &mut Ui) {
+        let analysis = self.analysed_take().and_then(|(_, t)| t.analysis.as_ref());
+        let Some(analysis) = analysis else {
+            return;
+        };
+        let tolerance = self.saved.tolerance.ms();
+        let counts = analysis.counts(tolerance);
+        let percent = counts.percent();
+        section_title(ui, "Genau im Takt");
+        let text = RichText::new(format!("{percent} %"));
+        ui.label(text.size(40.0).color(percent_color(percent)));
+        ui.label(format!("{} von {} Tönen", counts.on_time, counts.total()));
+        ui.add_space(4.0);
+        for (label, count) in [
+            ("Zu früh", counts.early),
+            ("Zu spät", counts.late),
+            ("Falsche Tasten", counts.wrong),
+            ("Ausgelassen", counts.missed),
+        ] {
+            ui.horizontal(|ui| {
+                ui.label(muted(label));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(count.to_string());
+                });
+            });
+        }
+        if let (Some(mean), Some(spread)) = (analysis.mean_ms(), analysis.spread_ms()) {
+            section_title(ui, "Durchschnitt");
+            ui.label(timing_text(mean));
+            ui.label(muted(format!("Schwankung: {spread:.0} ms")));
+        }
+        let trouble = analysis.trouble(tolerance);
+        if !trouble.is_empty() {
+            let names = Names {
+                notation: self.saved.notation,
+                fifths: analysis.spelling,
+            };
+            section_title(ui, "Die schwierigsten Töne");
+            ui.label(names.list(trouble));
+        }
+        ui.add_space(6.0);
+        ui.label(RichText::new(analysis.advice(tolerance)).strong());
     }
 
     fn take_list(&mut self, ui: &mut Ui) {
         enum TakeAction {
+            Analyse,
             Play,
             Stop,
             Midi,
@@ -546,6 +633,9 @@ impl MiditierenApp {
                 } else {
                     button("Anhören", true, TakeAction::Play);
                 }
+                if take.analysis.is_some() {
+                    button("Taktanalyse", true, TakeAction::Analyse);
+                }
                 button("Als MIDI speichern", !exporting, TakeAction::Midi);
                 button("Als WAV speichern", !exporting, TakeAction::Wav);
                 button("Als Übung öffnen", true, TakeAction::Practise);
@@ -559,6 +649,10 @@ impl MiditierenApp {
             return;
         };
         match action {
+            TakeAction::Analyse => {
+                let name = self.takes[index].name.clone();
+                self.open_analysis(name);
+            }
             TakeAction::Play => self.play_take(index),
             TakeAction::Stop => self.stop(),
             TakeAction::Midi => self.save_take(index, false),

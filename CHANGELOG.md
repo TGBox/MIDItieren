@@ -1,8 +1,13 @@
 # Changelog
 
+## SemVer v0.4.0
+
+- 2027-01-02 (a4a8357): feat: record runs and analyse how well notes hit the beat
+
 ## SemVer v0.3.0
 
-- 2027-01-02 (c7fe208): feat: add sounds, recording, sheet music, scales and many more lessons
+- 2027-01-02 (b3b1a88): Merge pull request #3 from TGBox/claude/project-thread-9d7wmu
+- 2027-01-02 (f7c824b): feat: add sounds, recording, sheet music, scales and many more lessons
 
 ## SemVer v0.2.0
 

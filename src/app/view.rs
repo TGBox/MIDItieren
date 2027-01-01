@@ -1,6 +1,7 @@
 //! Window frame: navigation, status bar, feedback panel and stage.
 
 use super::{MiditierenApp, Page};
+use crate::chart::TimingChart;
 use crate::music;
 use crate::music::Notation;
 use crate::practice::{self, Mode, Verdict};
@@ -218,11 +219,15 @@ impl MiditierenApp {
     fn feedback(&mut self, ui: &mut Ui) {
         if self.page == Page::Reading {
             self.reading_feedback(ui);
+        } else if self.shows_analysis() {
+            self.analysis_feedback(ui);
         } else if let Some(summary) = self.summary.clone() {
             self.result(ui, &summary);
         } else {
             self.live_feedback(ui);
         }
+
+        self.analysis_link(ui);
 
         let names = self.names();
         let held: Vec<u8> = self.held.keys().copied().collect();
@@ -238,8 +243,7 @@ impl MiditierenApp {
             }
         }
 
-        let timed = self.mode == Mode::Tempo || self.page.has_metronome();
-        if timed && !self.offsets.is_empty() {
+        if self.is_timed() && !self.shows_analysis() && !self.offsets.is_empty() {
             section_title(ui, "Takt der letzten Töne");
             self.offsets.make_contiguous();
             stage::timing_meter(ui, self.offsets.as_slices().0);
@@ -395,7 +399,10 @@ impl MiditierenApp {
             Page::Reading => Lane::Question(self.trainer.question()),
             Page::Metronome => Lane::Metronome(self.beat_display()),
             Page::Record if self.run.is_some() => Lane::Metronome(self.beat_display()),
-            Page::Record => Lane::Hint("Spiel einfach los"),
+            Page::Record => match self.analysis_chart() {
+                Some(chart) => Lane::Analysis(chart),
+                None => Lane::Hint("Spiel einfach los"),
+            },
         };
         let labels = match (self.page, self.saved.key_labels) {
             // Names on the keys would give the answer away.
@@ -417,6 +424,40 @@ impl MiditierenApp {
         };
         let key = view.show(ui);
         self.mouse_input(key);
+    }
+
+    fn shows_analysis(&self) -> bool {
+        self.page == Page::Record && self.run.is_none() && self.analysis_chart().is_some()
+    }
+
+    fn analysis_chart(&self) -> Option<TimingChart<'_>> {
+        let (index, take) = self.analysed_take()?;
+        let analysis = take.analysis.as_ref()?;
+        let player = self.player.as_ref().filter(|p| p.take == index);
+        Some(TimingChart {
+            analysis,
+            tolerance: self.saved.tolerance.ms(),
+            names: music::Names {
+                notation: self.saved.notation,
+                fifths: analysis.spelling,
+            },
+            playhead: player.map(|p| super::signed_seconds(p.started, Instant::now())),
+        })
+    }
+
+    /// Offers the analysis of the latest recording after a run.
+    fn analysis_link(&mut self, ui: &mut Ui) {
+        if !self.is_timed() || self.run.is_some() || self.shows_analysis() {
+            return;
+        }
+        let latest = self.takes.last().filter(|t| t.analysis.is_some());
+        let Some(name) = latest.map(|t| t.name.clone()) else {
+            return;
+        };
+        ui.add_space(6.0);
+        if ui.button(format!("Taktanalyse: {name}")).clicked() {
+            self.open_analysis(name);
+        }
     }
 
     /// Keys to press next, or the ones sounding during playback.

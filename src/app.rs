@@ -5,6 +5,7 @@ mod pages;
 mod tests;
 mod view;
 
+use crate::analysis::{Outcome, Tolerance};
 use crate::lessons::Category;
 use crate::midi_input::{InputEvent, KeyEvent, MidiKeyboard};
 use crate::music::{Names, Notation};
@@ -129,6 +130,9 @@ struct Saved {
     /// Accompany exercises with the matching groove instead of clicks.
     use_groove: bool,
     practice_subdivision: Subdivision,
+    /// Record every run that is played in time.
+    auto_record: bool,
+    tolerance: Tolerance,
     /// Show sheet music instead of falling notes.
     sheet_view: bool,
     sheet_names: bool,
@@ -152,6 +156,8 @@ impl Default for Saved {
             metronome: Metronome::default(),
             use_groove: false,
             practice_subdivision: Subdivision::None,
+            auto_record: false,
+            tolerance: Tolerance::default(),
             sheet_view: false,
             sheet_names: true,
             key_labels: KeyLabels::default(),
@@ -262,6 +268,10 @@ pub struct MiditierenApp {
     trainer: Trainer,
     taps: Vec<Instant>,
     recorder: Option<Recorder>,
+    /// The recording was started by a run and ends with it.
+    auto_recording: bool,
+    /// Name of the take whose timing analysis is open.
+    analysed: Option<String>,
     takes: Vec<Take>,
     take_count: u32,
     player: Option<Player>,
@@ -339,6 +349,8 @@ impl MiditierenApp {
             trainer: Trainer::new(saved.clef, saved.level, seed),
             taps: Vec::new(),
             recorder: None,
+            auto_recording: false,
+            analysed: None,
             takes: Vec::new(),
             take_count: 0,
             player: None,
@@ -450,11 +462,38 @@ impl MiditierenApp {
 
     fn start(&mut self) {
         self.reset();
+        if self.saved.auto_record && self.is_timed() && self.recorder.is_none() {
+            self.recorder = Some(Recorder::new(self.pedal));
+            self.auto_recording = true;
+        }
         self.run = Some(Run::new());
     }
 
-    /// Stops exercises, the metronome and playback. A recording continues.
+    /// True if playing is measured against the beat on this page.
+    fn is_timed(&self) -> bool {
+        self.page.has_metronome() || (self.song().is_some() && self.mode == Mode::Tempo)
+    }
+
+    /// Describes what is being played, for the analysis of a recording.
+    fn run_context(&self) -> (String, i32) {
+        let Some(song) = self.song() else {
+            let metronome = &self.saved.metronome;
+            let meter = metronome.meter().label();
+            let text = format!("Metronom, {meter}, {} Viertel pro Minute", metronome.bpm);
+            return (text, 0);
+        };
+        let part = self.section.and_then(|i| song.sections.get(i));
+        let part = part.map_or("Ganzes Stück", |s| s.name.as_str());
+        let percent = self.saved.tempo_percent;
+        let text = format!("{}, {part}, {percent} % Tempo", song.title);
+        (text, song.spelling)
+    }
+
+    /// Stops exercises, the metronome and playback. A manual recording continues.
     fn stop(&mut self) {
+        if self.auto_recording {
+            self.finish_recording();
+        }
         self.run = None;
         self.player = None;
         if let Some(synth) = &self.synth {
@@ -584,9 +623,27 @@ impl MiditierenApp {
             }
             self.offsets.push_back(ms);
         }
+        let outcome = match verdict {
+            Verdict::Timed(ms) => Some(Outcome::Timed(ms)),
+            Verdict::Wrong { expected, .. } if self.is_timed() => Some(Outcome::Wrong(expected)),
+            Verdict::Correct | Verdict::Wrong { .. } => None,
+        };
+        if let Some(outcome) = outcome {
+            self.log_outcome(at, pitch, outcome);
+        }
         let good = verdict.is_good();
         self.verdict = Some(verdict);
         good
+    }
+
+    fn log_outcome(&mut self, at: Instant, pitch: u8, outcome: Outcome) {
+        if self.recorder.is_none() {
+            return;
+        }
+        let context = self.run_context();
+        if let Some(recorder) = &mut self.recorder {
+            recorder.judge(at, pitch, outcome, context);
+        }
     }
 
     fn handle_pedal(&mut self, down: bool, at: Instant) {
@@ -622,8 +679,12 @@ impl MiditierenApp {
         self.run = Some(run);
 
         if has_song {
-            let judged = time - self.saved.latency_ms / 1000.0;
-            self.practice.advance(judged);
+            let latency = self.saved.latency_ms / 1000.0;
+            let judged = time - latency;
+            for (pitch, due) in self.practice.advance(judged) {
+                let at = self.run.as_ref().map(|run| run.instant(due + latency));
+                self.log_outcome(at.unwrap_or(now), pitch, Outcome::Missed);
+            }
             if self.practice.is_finished(judged) {
                 self.finish();
             }
@@ -739,6 +800,9 @@ impl MiditierenApp {
 
     fn finish(&mut self) {
         self.run = None;
+        if self.auto_recording {
+            self.finish_recording();
+        }
         self.shown_position = self.practice.start_beat;
         let Some(key) = self.score_key() else {
             return;
@@ -750,9 +814,17 @@ impl MiditierenApp {
     }
 
     fn toggle_recording(&mut self) {
-        let Some(recorder) = self.recorder.take() else {
+        if self.recorder.is_some() {
+            self.finish_recording();
+        } else {
             self.player = None;
             self.recorder = Some(Recorder::new(self.pedal));
+        }
+    }
+
+    fn finish_recording(&mut self) {
+        let automatic = std::mem::take(&mut self.auto_recording);
+        let Some(recorder) = self.recorder.take() else {
             return;
         };
         let name = format!("Aufnahme {}", self.take_count + 1);
@@ -763,6 +835,8 @@ impl MiditierenApp {
                 let page = Page::Record.label();
                 self.inform(format!("{name} liegt unter \"{page}\" bereit."));
             }
+            // Stopping a run without playing needs no message.
+            None if automatic => {}
             None => self.inform("Nichts aufgenommen, es wurde keine Taste gespielt.".to_owned()),
         }
     }
@@ -777,6 +851,17 @@ impl MiditierenApp {
                 next: 0,
             });
         }
+    }
+
+    /// Opens the timing analysis of a take.
+    fn open_analysis(&mut self, name: String) {
+        self.open_page(Page::Record);
+        self.analysed = Some(name);
+    }
+
+    fn analysed_take(&self) -> Option<(usize, &Take)> {
+        let name = self.analysed.as_ref()?;
+        self.takes.iter().enumerate().find(|(_, t)| t.name == *name)
     }
 
     fn take_as_midi(&self, take: &Take) -> Result<Vec<u8>> {
