@@ -1,6 +1,6 @@
 //! Window frame: navigation, status bar, feedback panel and stage.
 
-use super::{MiditierenApp, Page};
+use super::{MiditierenApp, Page, Piece};
 use crate::chart::TimingChart;
 use crate::music;
 use crate::music::Notation;
@@ -364,21 +364,26 @@ impl MiditierenApp {
                 }
             } else if let Some(next) = self.next_entry() {
                 if ui.button("Nächstes Stück").clicked() {
-                    self.select(next);
+                    self.open_piece(next);
                 }
             }
         });
     }
 
     /// Following library entry of the same kind.
-    fn next_entry(&self) -> Option<usize> {
+    fn next_entry(&self) -> Option<Piece> {
+        if let Some(open) = self.open_file.as_ref().filter(|_| self.page == Page::Songs) {
+            let index = self.files.iter().position(|f| f.path == open.path)?;
+            let next = self.files.get(index + 1)?;
+            return (next.group == self.files[index].group).then_some(Piece::File(index + 1));
+        }
         let (index, lessons) = match self.page {
             Page::Lessons => (self.lesson + 1, true),
             Page::Songs => (self.piece + 1, false),
             _ => return None,
         };
         let entry = self.entries.get(index)?;
-        (entry.is_lesson() == lessons).then_some(index)
+        (entry.is_lesson() == lessons).then_some(Piece::Entry(index))
     }
 
     fn stage(&mut self, ui: &mut Ui) {

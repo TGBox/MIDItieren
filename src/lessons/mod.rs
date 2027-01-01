@@ -139,6 +139,7 @@ fn build(lesson: &Lesson) -> Result<Song> {
         spelling: spelling_center(lesson),
         groove: lesson.groove,
         prefers_sheet: lesson.sheet,
+        voices: Vec::new(),
         notes,
         sections,
     })

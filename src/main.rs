@@ -6,6 +6,7 @@ mod app;
 mod chart;
 mod fingering;
 mod lessons;
+mod library;
 mod midi_input;
 mod music;
 mod practice;

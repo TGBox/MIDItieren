@@ -200,11 +200,10 @@ fn own_pieces_can_be_removed() {
     let song = app.entries[0].song.clone();
     app.entries.push(Entry {
         category: None,
-        path: None,
         song,
     });
     app.select(count);
-    app.remove(count);
+    app.remove_entry(count);
     assert_eq!(app.entries.len(), count);
     assert!(app.song().is_some());
 }
@@ -212,9 +211,123 @@ fn own_pieces_can_be_removed() {
 #[test]
 fn broken_file_shows_a_notice_and_keeps_the_song() {
     let mut app = app();
-    app.import(Path::new("does-not-exist.mid"));
+    app.import(&[PathBuf::from("does-not-exist.mid")]);
     assert!(app.notice.is_some());
+    assert!(app.files.is_empty() && app.saved.imported.is_empty());
     assert_eq!((app.page, app.lesson), (Page::Lessons, 0));
+}
+
+/// Temporary collection with one playable file per entry, removed when dropped.
+struct Collection(PathBuf);
+
+/// MIDI file that repeats a four-note bar.
+fn melody(bars: u64) -> Vec<u8> {
+    let mut recorder = Recorder::new(false);
+    let start = Instant::now();
+    for (index, pitch) in (0..bars * 4).zip([48, 60, 64, 67].into_iter().cycle()) {
+        let at = start + Duration::from_millis(index * 500);
+        let velocity = 90;
+        recorder.push(Action::Press { pitch, velocity }, at);
+        recorder.push(Action::Release { pitch }, at + Duration::from_millis(400));
+    }
+    let take = recorder.finish("x".to_owned(), start + Duration::from_secs(bars * 2));
+    let take = take.unwrap();
+    take.to_midi(120, Instrument::Piano).unwrap()
+}
+
+impl Collection {
+    fn new(name: &str, files: &[&str]) -> Self {
+        let id = std::process::id();
+        let root = std::env::temp_dir().join(format!("miditieren-{name}-{id}"));
+        let bytes = melody(1);
+        for file in files {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, &bytes).unwrap();
+        }
+        Self(root)
+    }
+}
+
+impl Drop for Collection {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn wait_for_scan(app: &mut MiditierenApp) {
+    let start = Instant::now();
+    while app.scan.is_some() {
+        app.poll_scan();
+        assert!(start.elapsed() < Duration::from_secs(30), "scan hangs");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn folders_are_grouped_opened_and_forgotten() {
+    let files = ["Jazz/Blue.mid", "Rock/Anna.mid", "Rock/Zoo.mid"];
+    let collection = Collection::new("folders", &files);
+    let root = collection.0.clone();
+    let mut app = app();
+    app.import(&[root.join("Rock"), root.clone()]);
+    let folders = std::slice::from_ref(&root);
+    assert_eq!(app.saved.folders, folders, "parent replaces child");
+    wait_for_scan(&mut app);
+    let found: Vec<(&str, &str)> = app
+        .files
+        .iter()
+        .map(|f| (f.group.as_str(), f.title.as_str()))
+        .collect();
+    assert_eq!(found, [("Jazz", "Blue"), ("Rock", "Anna"), ("Rock", "Zoo")]);
+
+    app.open_piece(Piece::File(1));
+    assert_eq!(app.page, Page::Songs);
+    assert_eq!(app.song().unwrap().title, "Anna");
+    app.start();
+    for pitch in [48, 60, 64, 67] {
+        tap(&mut app, pitch);
+    }
+    app.tick(Instant::now());
+    assert_eq!(app.mastered_sections("Anna"), 1);
+
+    app.forget_folder(&root);
+    assert!(app.files.is_empty() && app.open_file.is_none());
+    assert!(root.join("Rock/Anna.mid").exists(), "files are kept");
+}
+
+#[test]
+fn removed_files_report_a_problem_and_keep_the_piece() {
+    let collection = Collection::new("gone", &["Pop/A.mid", "Pop/B.mid"]);
+    let mut app = app();
+    app.import(std::slice::from_ref(&collection.0));
+    wait_for_scan(&mut app);
+    app.open_piece(Piece::File(0));
+    std::fs::remove_file(collection.0.join("Pop/B.mid")).unwrap();
+    app.open_piece(Piece::File(1));
+    assert!(app.notice.as_ref().is_some_and(|(_, problem)| *problem));
+    assert_eq!(app.song().unwrap().title, "A");
+}
+
+/// Drawing must stay quick for a collection of this size.
+#[test]
+fn large_collections_stay_responsive() {
+    let names: Vec<String> = (0..3000)
+        .map(|i| format!("Genre {:02}/Lied_{i}.mid", i % 30))
+        .collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let collection = Collection::new("large", &names);
+    let mut app = app();
+    app.import(std::slice::from_ref(&collection.0));
+    wait_for_scan(&mut app);
+    assert_eq!(app.files.len(), 3000);
+    app.search = "lied".to_owned();
+    let mut harness = harness(app);
+    let start = Instant::now();
+    harness.run_steps(20);
+    let frame = start.elapsed() / 20;
+    println!("average frame: {frame:?}");
+    assert!(frame < Duration::from_millis(100), "{frame:?}");
 }
 
 #[test]
@@ -303,6 +416,32 @@ fn screenshots() {
     app.mode = Mode::Tempo;
     app.reset();
     save("blues", &mut h);
+
+    let files = [
+        "Blues/Crossroad Shuffle.mid",
+        "Filmmusik/Abspann.mid",
+        "Jazz/Blue Evening.mid",
+        "Jazz/Late Night Walk.mid",
+        "Jazz/Ein sehr langer Titel, der nicht in die Liste passt.mid",
+        "Rock/80er/Neon Lights.mid",
+        "Rock/90er/Garage Days.mid",
+    ];
+    let collection = Collection::new("screens", &files);
+    std::fs::write(collection.0.join("Jazz/Blue Evening.mid"), melody(60)).unwrap();
+    let app = h.state_mut();
+    app.mode = Mode::Wait;
+    app.import(std::slice::from_ref(&collection.0));
+    wait_for_scan(app);
+    let closed = Category::SONGS.map(|c| c.label().to_owned());
+    app.saved.toggled_groups.extend(closed);
+    app.saved.toggled_groups.insert("Jazz".to_owned());
+    let index = app.files.iter().position(|f| f.title == "Blue Evening");
+    app.open_piece(Piece::File(index.unwrap()));
+    save("library", &mut h);
+    h.state_mut().search = "night".to_owned();
+    save("library_search", &mut h);
+    h.state_mut().search.clear();
+    h.state_mut().forget_folder(&collection.0);
 
     let app = h.state_mut();
     app.mode = Mode::Wait;

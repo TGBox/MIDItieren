@@ -1,8 +1,13 @@
 # Changelog
 
+## SemVer v0.5.0
+
+- 2027-01-02 (c974d3c): feat: import whole MIDI folders grouped by genre
+
 ## SemVer v0.4.0
 
-- 2027-01-02 (a4a8357): feat: record runs and analyse how well notes hit the beat
+- 2027-01-02 (59ffcb4): Merge pull request #4 from TGBox/claude/project-thread-9d7wmu
+- 2027-01-02 (0cfc6d7): feat: record runs and analyse how well notes hit the beat
 
 ## SemVer v0.3.0
 

@@ -5,7 +5,7 @@ use crate::music;
 use crate::rhythm::{Groove, Meter};
 use anyhow::{bail, Context, Result};
 use midly::{MetaMessage, MidiMessage, Smf, Timing, TrackEventKind};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Notes starting within this many beats of each other belong to one chord.
 pub const CHORD_EPSILON: f64 = 0.06;
@@ -37,6 +37,66 @@ pub struct Section {
     pub end: f64,
 }
 
+/// One instrument of a MIDI file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Voice {
+    pub label: String,
+    /// True if its notes are part of the exercise.
+    pub selected: bool,
+}
+
+/// Notes of one channel in one track.
+struct RawVoice {
+    track_name: String,
+    channel: u8,
+    /// General MIDI program, None if the file does not choose one.
+    program: Option<u8>,
+    notes: Vec<Note>,
+}
+
+impl RawVoice {
+    fn is_piano(&self) -> bool {
+        self.program.is_none_or(|p| p < 8)
+    }
+
+    fn mean_pitch(&self) -> f64 {
+        mean_pitch(&self.notes)
+    }
+
+    fn label(&self) -> String {
+        /// Names of the sixteen General MIDI instrument families.
+        const FAMILIES: [&str; 16] = [
+            "Klavier",
+            "Glocken und Mallets",
+            "Orgel",
+            "Gitarre",
+            "Bass",
+            "Streicher",
+            "Ensemble und Chor",
+            "Blechbläser",
+            "Holzbläser",
+            "Flöten",
+            "Synth-Melodie",
+            "Synth-Fläche",
+            "Effekte",
+            "Weltinstrumente",
+            "Schlaginstrumente",
+            "Geräusche",
+        ];
+        let family = self
+            .program
+            .and_then(|p| FAMILIES.get(usize::from(p / 8)))
+            .copied()
+            .unwrap_or("Instrument unbekannt");
+        let count = self.notes.len();
+        if self.track_name.is_empty() {
+            format!("{family}, {count} Töne")
+        } else {
+            format!("{} ({family}, {count} Töne)", self.track_name)
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Song {
     /// Title and intro may contain tone names in braces.
@@ -53,6 +113,8 @@ pub struct Song {
     pub groove: Groove,
     /// Show sheet music instead of falling notes by default.
     pub prefers_sheet: bool,
+    /// Voices of an imported file, empty for built-in songs.
+    pub voices: Vec<Voice>,
     pub notes: Vec<Note>,
     pub sections: Vec<Section>,
 }
@@ -173,7 +235,8 @@ fn parse_pitch(name: &str) -> Result<u8> {
 }
 
 /// Imports a standard MIDI file. Only the first tempo and time signature are used.
-pub fn import_midi(title: &str, bytes: &[u8]) -> Result<Song> {
+/// `choice` lists the voices to play; without it a suitable selection is made.
+pub fn import_midi(title: &str, bytes: &[u8], choice: Option<&[usize]>) -> Result<Song> {
     let smf = Smf::parse(bytes).context("Das ist keine lesbare MIDI-Datei.")?;
     let ticks_per_beat = match smf.header.timing {
         Timing::Metrical(ticks) if ticks.as_int() > 0 => f64::from(ticks.as_int()),
@@ -181,13 +244,15 @@ pub fn import_midi(title: &str, bytes: &[u8]) -> Result<Song> {
     };
     let mut bpm = None;
     let mut meter = None;
-    let mut voices: Vec<Vec<Note>> = Vec::new();
+    let mut voices: Vec<RawVoice> = Vec::new();
+    let mut programs: HashMap<u8, u8> = HashMap::new();
 
     for track in &smf.tracks {
         let mut tick = 0u64;
         // Type 0 files keep both hands in one track, so split voices by channel.
         let mut by_channel: HashMap<u8, Vec<Note>> = HashMap::new();
         let mut open: HashMap<(u8, u8), u64> = HashMap::new();
+        let mut track_name = String::new();
         for event in track {
             tick += u64::from(event.delta.as_int());
             match event.kind {
@@ -198,6 +263,15 @@ pub fn import_midi(title: &str, bytes: &[u8]) -> Result<Song> {
                     if num > 0 && den <= 5 =>
                 {
                     meter.get_or_insert(Meter::from_signature(u32::from(num), 1 << den));
+                }
+                TrackEventKind::Meta(MetaMessage::TrackName(name)) if track_name.is_empty() => {
+                    track_name = decode_name(name);
+                }
+                TrackEventKind::Midi {
+                    channel,
+                    message: MidiMessage::ProgramChange { program },
+                } => {
+                    programs.entry(channel.as_int()).or_insert(program.as_int());
                 }
                 // Channel 10 carries drums.
                 TrackEventKind::Midi { channel, message } if channel.as_int() != 9 => {
@@ -227,13 +301,37 @@ pub fn import_midi(title: &str, bytes: &[u8]) -> Result<Song> {
         }
         let mut channels: Vec<_> = by_channel.into_iter().collect();
         channels.sort_by_key(|(channel, _)| *channel);
-        voices.extend(channels.into_iter().map(|(_, notes)| notes));
+        voices.extend(channels.into_iter().map(|(channel, notes)| RawVoice {
+            track_name: track_name.clone(),
+            channel,
+            program: None,
+            notes,
+        }));
+    }
+    // Programs may be set in another track than the notes.
+    for voice in &mut voices {
+        voice.program = programs.get(&voice.channel).copied();
     }
 
     if voices.is_empty() {
         bail!("Die MIDI-Datei enthält keine spielbaren Noten.");
     }
-    let mut notes = assign_hands(voices);
+    let chosen = match choice {
+        Some(choice) if choice.iter().any(|i| *i < voices.len()) => choice.to_vec(),
+        _ => suitable_voices(&voices),
+    };
+    let labels = voices.iter().enumerate().map(|(index, voice)| Voice {
+        label: voice.label(),
+        selected: chosen.contains(&index),
+    });
+    let labels = labels.collect();
+    let played = voices
+        .into_iter()
+        .enumerate()
+        .filter(|(index, _)| chosen.contains(index))
+        .map(|(_, voice)| voice.notes)
+        .collect();
+    let mut notes = assign_hands(played);
     notes.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.pitch.cmp(&b.pitch)));
     fingering::suggest(&mut notes);
     let fifths = music::estimate_key(notes.iter().map(|n| (n.pitch, n.duration)))
@@ -248,6 +346,7 @@ pub fn import_midi(title: &str, bytes: &[u8]) -> Result<Song> {
         spelling: fifths,
         groove: Groove::Click,
         prefers_sheet: false,
+        voices: labels,
         notes,
         sections: Vec::new(),
     };
@@ -261,42 +360,98 @@ pub fn import_midi(title: &str, bytes: &[u8]) -> Result<Song> {
     Ok(song)
 }
 
-/// Exactly two voices are treated as two hands, anything else is split at middle C.
+/// Track names are UTF-8 in newer files and Latin-1 in older ones.
+fn decode_name(bytes: &[u8]) -> String {
+    let text = std::str::from_utf8(bytes).map_or_else(
+        |_| bytes.iter().map(|b| char::from(*b)).collect(),
+        str::to_owned,
+    );
+    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+    clean.trim().chars().take(40).collect()
+}
+
+/// Picks the voices that make sense on a piano: the piano parts, or else the melody.
+fn suitable_voices(voices: &[RawVoice]) -> Vec<usize> {
+    const MAX_PIANO_PARTS: usize = 2;
+    const MELODY_NAMES: [&str; 6] = ["melod", "vocal", "gesang", "stimme", "lead", "voice"];
+    if voices.len() <= 2 || voices.iter().all(RawVoice::is_piano) {
+        return (0..voices.len()).collect();
+    }
+    let by_size = |list: &mut Vec<usize>| {
+        list.sort_by_key(|i| std::cmp::Reverse(voices[*i].notes.len()));
+    };
+    let mut pianos: Vec<usize> = (0..voices.len())
+        .filter(|i| voices[*i].program.is_some() && voices[*i].is_piano())
+        .collect();
+    if !pianos.is_empty() {
+        by_size(&mut pianos);
+        pianos.truncate(MAX_PIANO_PARTS);
+        return pianos;
+    }
+    let mut named: Vec<usize> = (0..voices.len())
+        .filter(|i| {
+            let name = voices[*i].track_name.to_lowercase();
+            MELODY_NAMES.iter().any(|m| name.contains(m))
+        })
+        .collect();
+    if !named.is_empty() {
+        by_size(&mut named);
+        named.truncate(1);
+        return named;
+    }
+    // Without a hint, the melody is usually the highest part that plays throughout.
+    let largest = voices.iter().map(|v| v.notes.len()).max().unwrap_or(0);
+    (0..voices.len())
+        .filter(|i| voices[*i].notes.len() * 5 >= largest)
+        .max_by(|a, b| {
+            let (a, b) = (voices[*a].mean_pitch(), voices[*b].mean_pitch());
+            a.total_cmp(&b)
+        })
+        .into_iter()
+        .collect()
+}
+
+fn mean_pitch(notes: &[Note]) -> f64 {
+    notes.iter().map(|n| f64::from(n.pitch)).sum::<f64>() / notes.len().max(1) as f64
+}
+
+/// Two voices are treated as two hands and a single high voice as the right hand.
+/// Anything else is split at middle C.
 fn assign_hands(mut voices: Vec<Vec<Note>>) -> Vec<Note> {
-    let mean = |v: &[Note]| v.iter().map(|n| f64::from(n.pitch)).sum::<f64>() / v.len() as f64;
+    const LOWEST_MELODY_NOTE: u8 = 52;
     if voices.len() == 2 {
-        let lower = usize::from(mean(&voices[1]) < mean(&voices[0]));
+        let lower = usize::from(mean_pitch(&voices[1]) < mean_pitch(&voices[0]));
         for note in &mut voices[lower] {
             note.hand = Hand::Left;
         }
-        voices.concat()
-    } else {
-        let mut notes = voices.concat();
-        for note in &mut notes {
-            if note.pitch < 60 {
-                note.hand = Hand::Left;
-            }
-        }
-        notes
+        return voices.concat();
     }
+    let is_melody = voices.len() == 1 && voices[0].iter().all(|n| n.pitch >= LOWEST_MELODY_NOTE);
+    let mut notes = voices.concat();
+    if !is_melody {
+        for note in notes.iter_mut().filter(|n| n.pitch < 60) {
+            note.hand = Hand::Left;
+        }
+    }
+    notes
 }
 
+/// Splits a song into parts of four bars and leaves out empty ones.
 fn split_into_sections(song: &Song) -> Vec<Section> {
-    const BARS: usize = 4;
-    let bar = song.meter.bar_len();
-    let bar_count = (song.end() / bar).ceil() as usize;
-    (0..bar_count)
-        .step_by(BARS)
-        .filter_map(|first| {
-            let last = (first + BARS).min(bar_count);
-            let (start, end) = (first as f64 * bar, last as f64 * bar);
-            let notes: Vec<Note> = song.notes_in(start, end).cloned().collect();
-            (!notes.is_empty()).then(|| Section {
-                name: format!("Takte {}–{}", first + 1, last),
-                explanation: describe(&notes, song.fifths),
-                start,
-                end,
-            })
+    const BARS: u64 = 4;
+    let length = BARS as f64 * song.meter.bar_len();
+    let mut parts: BTreeMap<u64, Vec<Note>> = BTreeMap::new();
+    for note in &song.notes {
+        let part = ((note.start + CHORD_EPSILON) / length) as u64;
+        parts.entry(part).or_default().push(note.clone());
+    }
+    parts
+        .into_iter()
+        .map(|(part, notes)| Section {
+            name: format!("Takte {}–{}", part * BARS + 1, (part + 1) * BARS),
+            explanation: describe(&notes, song.fifths),
+            start: part as f64 * length,
+            end: (part + 1) as f64 * length,
         })
         .collect()
 }
@@ -392,7 +547,7 @@ mod tests {
         let mut bytes = Vec::new();
         smf.write_std(&mut bytes).unwrap();
 
-        let song = import_midi("Test", &bytes).unwrap();
+        let song = import_midi("Test", &bytes, None).unwrap();
         assert!((song.bpm - 100.0).abs() < 1e-6);
         assert_eq!(song.meter.label(), "6/8");
         assert_eq!(song.meter.bar_len(), 3.0);
@@ -402,8 +557,118 @@ mod tests {
         assert_eq!(song.sections.len(), 1);
     }
 
+    /// Builds a file with one track per `(name, program, pitches)`.
+    fn band(parts: &[(&'static str, Option<u8>, &[u8])]) -> Vec<u8> {
+        let mut smf = Smf::new(Header::new(Format::Parallel, Timing::Metrical(480.into())));
+        for (index, (name, program, pitches)) in parts.iter().enumerate() {
+            let channel = u8::try_from(index).unwrap().into();
+            let mut track = vec![TrackEvent {
+                delta: 0.into(),
+                kind: TrackEventKind::Meta(MetaMessage::TrackName(name.as_bytes())),
+            }];
+            if let Some(program) = program {
+                track.push(TrackEvent {
+                    delta: 0.into(),
+                    kind: TrackEventKind::Midi {
+                        channel,
+                        message: MidiMessage::ProgramChange {
+                            program: (*program).into(),
+                        },
+                    },
+                });
+            }
+            for pitch in *pitches {
+                for (delta, vel) in [(0, 90), (480, 0)] {
+                    let mut event = note_event(delta, *pitch, vel);
+                    if let TrackEventKind::Midi { channel: c, .. } = &mut event.kind {
+                        *c = channel;
+                    }
+                    track.push(event);
+                }
+            }
+            smf.tracks.push(track);
+        }
+        let mut bytes = Vec::new();
+        smf.write_std(&mut bytes).unwrap();
+        bytes
+    }
+
+    fn selected(song: &Song) -> Vec<usize> {
+        let voices = song.voices.iter().enumerate();
+        voices.filter(|(_, v)| v.selected).map(|(i, _)| i).collect()
+    }
+
+    #[test]
+    fn band_files_use_the_piano_or_the_melody() {
+        let bass: &[u8] = &[36, 38, 40, 41];
+        let high: &[u8] = &[72, 74, 76, 77];
+        let with_piano = band(&[
+            ("Bass", Some(33), bass),
+            ("Strings", Some(48), high),
+            ("Piano", Some(0), &[48, 60, 64, 67]),
+        ]);
+        let song = import_midi("x", &with_piano, None).unwrap();
+        assert_eq!(selected(&song), [2]);
+        assert_eq!(song.voices[2].label, "Piano (Klavier, 4 Töne)");
+        assert!(song.has_hand(Hand::Left) && song.has_hand(Hand::Right));
+
+        let named = band(&[
+            ("Bass", Some(33), bass),
+            ("Strings", Some(48), high),
+            ("Lead Vocals", Some(65), &[60, 62, 64, 65]),
+        ]);
+        let song = import_midi("x", &named, None).unwrap();
+        assert_eq!(selected(&song), [2]);
+        assert!(
+            !song.has_hand(Hand::Left),
+            "a melody stays in the right hand"
+        );
+
+        let unnamed = band(&[
+            ("", Some(33), bass),
+            ("", Some(48), high),
+            ("", Some(30), &[55, 57, 59, 60]),
+        ]);
+        assert_eq!(selected(&import_midi("x", &unnamed, None).unwrap()), [1]);
+
+        // All parts are played if nothing marks them as other instruments.
+        let score = band(&[("", None, bass), ("", None, high), ("", None, high)]);
+        assert_eq!(
+            selected(&import_midi("x", &score, None).unwrap()),
+            [0, 1, 2]
+        );
+    }
+
+    #[test]
+    fn voices_can_be_chosen() {
+        let bytes = band(&[
+            ("Bass", Some(33), &[36, 38]),
+            ("Strings", Some(48), &[72, 74, 76]),
+            ("Piano", Some(0), &[60]),
+        ]);
+        let song = import_midi("x", &bytes, Some(&[0, 1])).unwrap();
+        assert_eq!((selected(&song), song.notes.len()), (vec![0, 1], 5));
+        // An outdated choice falls back to the automatic one.
+        let song = import_midi("x", &bytes, Some(&[9])).unwrap();
+        assert_eq!(selected(&song), [2]);
+    }
+
+    #[test]
+    fn distant_notes_do_not_create_endless_sections() {
+        let mut smf = Smf::new(Header::new(Format::SingleTrack, Timing::Metrical(1.into())));
+        smf.tracks.push(vec![
+            note_event(0, 60, 90),
+            note_event(1, 60, 0),
+            note_event(200_000_000, 62, 90),
+            note_event(1, 62, 0),
+        ]);
+        let mut bytes = Vec::new();
+        smf.write_std(&mut bytes).unwrap();
+        assert_eq!(import_midi("x", &bytes, None).unwrap().sections.len(), 2);
+    }
+
     #[test]
     fn rejects_garbage_files() {
-        assert!(import_midi("x", b"not midi").is_err());
+        assert!(import_midi("x", b"not midi", None).is_err());
     }
 }

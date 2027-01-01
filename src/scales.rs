@@ -353,6 +353,7 @@ impl ScaleSetup {
             spelling: fifths,
             groove: Groove::Click,
             prefers_sheet: false,
+            voices: Vec::new(),
             notes,
             sections: vec![
                 section("Aufwärts", format!("Die Töne: {tones}."), 0.0, middle),

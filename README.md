@@ -1,6 +1,6 @@
 # MIDItieren
 
-![Version](https://img.shields.io/badge/version-0.4.0-blue?style=flat)
+![Version](https://img.shields.io/badge/version-0.5.0-blue?style=flat)
 
 Eine App um Klavierspielen mit einem MIDI-Keyboard zu üben.
 
@@ -15,7 +15,8 @@ Eine App um Klavierspielen mit einem MIDI-Keyboard zu üben.
 - **Metronom**: neun Taktarten, fünf Unterteilungen, 16 Rhythmen, stille Takte, schrittweise Temposteigerung, Tempo tippen.
 - **Aufnahme**: speichern als MIDI oder WAV, anhören oder direkt als Übung öffnen.
 - **Taktanalyse**: *Mitschneiden* nimmt Durchgänge mit Metronom oder im Modus *Im Takt* auf. Danach siehst du, wie viele Töne genau auf dem Schlag lagen, zu früh, zu spät, falsch oder ausgelassen waren.
-- **Zehn Klänge**, umschaltbare Notennamen (deutsch oder englisch) und Import eigener `.mid`-Dateien.
+- **Eigene MIDI-Sammlung**: ganze Ordner hinzufügen, Unterordner werden zu aufklappbaren Genre-Gruppen. Die Suche findet Titel und Ordner. Bei Dateien mit vielen Instrumenten wählst du aus, welche Stimmen du spielst.
+- **Zehn Klänge** und umschaltbare Notennamen (deutsch oder englisch).
 
 Der Audio-Eingang (Tonerkennung per Mikrofon oder Line-In) ist noch nicht enthalten.
 
@@ -52,6 +53,7 @@ Dieses Projekt verwendet **egui / eframe**.
 | --- | --- |
 | `src/practice.rs` | Bewertung von Tönen und Timing, ohne Geräte- oder UI-Abhängigkeit |
 | `src/song.rs` | Liedmodell, Kurznotation, MIDI-Import |
+| `src/library.rs` | Liest Ordner mit MIDI-Dateien ein |
 | `src/lessons/` | Eingebaute Lektionen und Lieder |
 | `src/scales.rs` | Erzeugt Tonleiter-Übungen |
 | `src/reading.rs` | Trainer zum Notenlesen |
