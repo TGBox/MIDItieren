@@ -2,10 +2,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod fingering;
 mod lessons;
 mod midi_input;
 mod music;
 mod practice;
+mod reading;
+mod recording;
+mod rhythm;
+mod scales;
+mod sheet;
 mod song;
 mod stage;
 mod synth;
@@ -14,8 +20,8 @@ mod theme;
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 820.0])
-            .with_min_inner_size([960.0, 640.0]),
+            .with_inner_size([1360.0, 860.0])
+            .with_min_inner_size([1080.0, 680.0]),
         ..Default::default()
     };
     eframe::run_native(

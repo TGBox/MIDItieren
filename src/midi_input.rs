@@ -19,6 +19,16 @@ pub struct KeyEvent {
     pub at: Instant,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum InputEvent {
+    Key(KeyEvent),
+    /// Sustain pedal.
+    Pedal {
+        down: bool,
+        at: Instant,
+    },
+}
+
 pub struct MidiKeyboard {
     connection: Option<(String, MidiInputConnection<()>)>,
     /// Port chosen by the user. Without a choice the best port is picked.
@@ -26,8 +36,8 @@ pub struct MidiKeyboard {
     ports: Vec<String>,
     last_scan: Option<Instant>,
     error: Option<String>,
-    sender: Sender<KeyEvent>,
-    receiver: Receiver<KeyEvent>,
+    sender: Sender<InputEvent>,
+    receiver: Receiver<InputEvent>,
     pressed: HashMap<u8, Instant>,
 }
 
@@ -131,12 +141,15 @@ impl MidiKeyboard {
         Ok(())
     }
 
-    /// Returns all key events since the last call, without duplicates.
-    pub fn drain(&mut self) -> Vec<KeyEvent> {
-        let events: Vec<KeyEvent> = self.receiver.try_iter().collect();
+    /// Returns all events since the last call, without duplicates.
+    pub fn drain(&mut self) -> Vec<InputEvent> {
+        let events: Vec<InputEvent> = self.receiver.try_iter().collect();
         events
             .into_iter()
-            .filter(|event| self.accept(event))
+            .filter(|event| match event {
+                InputEvent::Key(key) => self.accept(key),
+                InputEvent::Pedal { .. } => true,
+            })
             .collect()
     }
 
@@ -163,24 +176,31 @@ fn best_port(ports: &[String]) -> Option<&str> {
         .map(String::as_str)
 }
 
-fn parse_message(message: &[u8], at: Instant) -> Option<KeyEvent> {
-    let [status, pitch, velocity] = *message else {
+fn parse_message(message: &[u8], at: Instant) -> Option<InputEvent> {
+    const SUSTAIN: u8 = 64;
+    let [status, first, second] = *message else {
         return None;
     };
     // Channel 10 carries the rhythm accompaniment.
-    if status & 0x0F == 9 || pitch > 127 {
+    if status & 0x0F == 9 || first > 127 {
         return None;
     }
-    let velocity = match status & 0xF0 {
-        0x90 => velocity,
-        0x80 => 0,
-        _ => return None,
+    let key = |velocity| {
+        Some(InputEvent::Key(KeyEvent {
+            pitch: first,
+            velocity,
+            at,
+        }))
     };
-    Some(KeyEvent {
-        pitch,
-        velocity,
-        at,
-    })
+    match status & 0xF0 {
+        0x90 => key(second),
+        0x80 => key(0),
+        0xB0 if first == SUSTAIN => Some(InputEvent::Pedal {
+            down: second >= 64,
+            at,
+        }),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -190,13 +210,24 @@ mod tests {
     #[test]
     fn parses_note_messages_only() {
         let now = Instant::now();
-        let parse = |m: &[u8]| parse_message(m, now).map(|e| (e.pitch, e.velocity));
+        let parse = |m: &[u8]| match parse_message(m, now) {
+            Some(InputEvent::Key(key)) => Some((key.pitch, key.velocity)),
+            _ => None,
+        };
         assert_eq!(parse(&[0x90, 60, 80]), Some((60, 80)));
         assert_eq!(parse(&[0x93, 60, 0]), Some((60, 0)));
         assert_eq!(parse(&[0x80, 60, 64]), Some((60, 0)));
         assert_eq!(parse(&[0x99, 36, 80]), None, "drum channel");
-        assert_eq!(parse(&[0xB0, 64, 127]), None, "pedal");
+        assert_eq!(parse(&[0xB0, 7, 127]), None, "volume");
         assert_eq!(parse(&[0xFE]), None, "active sensing");
+    }
+
+    #[test]
+    fn parses_the_sustain_pedal() {
+        let at = Instant::now();
+        let pedal = |down| Some(InputEvent::Pedal { down, at });
+        assert_eq!(parse_message(&[0xB0, 64, 127], at), pedal(true));
+        assert_eq!(parse_message(&[0xB0, 64, 20], at), pedal(false));
     }
 
     #[test]

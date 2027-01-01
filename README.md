@@ -1,18 +1,20 @@
 # MIDItieren
 
-![Version](https://img.shields.io/badge/version-0.2.0-blue?style=flat)
+![Version](https://img.shields.io/badge/version-0.3.0-blue?style=flat)
 
 Eine App um Klavierspielen mit einem MIDI-Keyboard zu üben.
 
 ## Funktionen
 
-- **Keyboard per USB-MIDI**: wird automatisch erkannt, auch wenn du es erst später einschaltest.
-- **Warten**: Das Stück wartet, bis du die richtige Taste drückst, und sagt dir, was falsch war.
-- **Im Takt**: Metronom mit Einzähler. Jeder Ton wird auf Tonhöhe und Timing geprüft.
-- **Anhören**: Die App spielt den Abschnitt vor.
-- **Lernbereich**: vier Grundlagen-Übungen und fünf Lieder, in Abschnitte zerlegt und erklärt, mit Fingersatz.
-- **Eigene Stücke**: `.mid`-Dateien öffnen oder ins Fenster ziehen. Tonart, Hände und Abschnitte werden geschätzt.
-- **Freies Spiel**: zeigt Töne, Intervalle und Akkorde, auf Wunsch mit Metronom.
+- **Keyboard per USB-MIDI**: wird automatisch erkannt, auch wenn du es erst später einschaltest. Das Haltepedal wird mit aufgenommen.
+- **Drei Übungsarten**: *Anhören*, *Warten* (das Stück wartet auf die richtige Taste) und *Im Takt* (Metronom oder Schlagzeug, Töne und Timing werden bewertet).
+- **41 Lektionen**: Grundlagen, Noten lesen, Takt und Rhythmus (2/4 bis 12/8, Triolen, Synkopen, Swing) und Musikrichtungen von Blues bis Bossa Nova.
+- **34 Lieder**: Kinderlieder, Traditionelles, Weihnachten, Klassik und Ragtime, in Abschnitten erklärt und mit Fingersatz.
+- **Tonleitern**: 14 Arten auf allen zwölf Grundtönen, mit einer oder beiden Händen, auch in Terzen oder Dreiergruppen.
+- **Noten lesen**: Trainer mit sechs Stufen für Violin- und Bassschlüssel. Alle Stücke lassen sich als Notenblatt anzeigen.
+- **Metronom**: neun Taktarten, fünf Unterteilungen, 16 Rhythmen, stille Takte, schrittweise Temposteigerung, Tempo tippen.
+- **Aufnahme**: speichern als MIDI oder WAV, anhören oder direkt als Übung öffnen.
+- **Zehn Klänge**, umschaltbare Notennamen (deutsch oder englisch) und Import eigener `.mid`-Dateien.
 
 Der Audio-Eingang (Tonerkennung per Mikrofon oder Line-In) ist noch nicht enthalten.
 
@@ -49,9 +51,21 @@ Dieses Projekt verwendet **egui / eframe**.
 | --- | --- |
 | `src/practice.rs` | Bewertung von Tönen und Timing, ohne Geräte- oder UI-Abhängigkeit |
 | `src/song.rs` | Liedmodell, Kurznotation, MIDI-Import |
-| `src/lessons.rs` | Eingebaute Übungen und Lieder |
-| `src/music.rs` | Notennamen, Intervalle, Akkorde, Tonart |
-| `src/midi_input.rs` | MIDI-Keyboard, liefert `KeyEvent` |
-| `src/synth.rs` | Metronom und Vorspielen |
-| `src/stage.rs` | Notenbahn, Klaviatur, Taktanzeige |
-| `src/app.rs`, `src/app/view.rs` | Anwendungszustand und Oberfläche |
+| `src/lessons/` | Eingebaute Lektionen und Lieder |
+| `src/scales.rs` | Erzeugt Tonleiter-Übungen |
+| `src/reading.rs` | Trainer zum Notenlesen |
+| `src/fingering.rs` | Schlägt Fingersätze vor |
+| `src/music.rs` | Notennamen, Schreibweise, Intervalle, Akkorde, Tonart |
+| `src/rhythm.rs` | Taktarten, Metronom, Rhythmen |
+| `src/midi_input.rs` | MIDI-Keyboard, liefert `InputEvent` |
+| `src/recording.rs` | Aufnahme, Export als MIDI und WAV |
+| `src/synth.rs` | Klänge und Schlagzeug |
+| `src/stage.rs`, `src/sheet.rs` | Notenbahn, Klaviatur, Notenblatt |
+| `src/app.rs`, `src/app/` | Anwendungszustand und Oberfläche |
+
+### Neue Lieder eintragen
+
+Lieder stehen in `src/lessons/songs.rs` in einer Kurznotation: `C4` ist eine Viertel, `F#4:0.5:2` eine Achtel
+mit Finger 2, `C4+E4+G4:4` ein Akkord, `-` eine Pause und `|` ein Taktstrich. Tonnamen in Texten stehen in
+geschweiften Klammern, etwa `{Bb}` oder `{A minor}`, damit die App sie in die gewählte Notation übersetzt.
+`cargo test` prüft, ob jeder Takt aufgeht.
