@@ -1,0 +1,458 @@
+//! Practice engine: compares played notes with a passage and judges pitch and timing.
+//!
+//! The engine knows nothing about clocks or devices. Callers pass the time in seconds
+//! since the run started, which keeps it independent of the input source.
+
+use crate::music;
+use crate::song::{Meter, Note, CHORD_EPSILON};
+
+/// Notes this close to the beat count as exactly in time.
+pub const PERFECT_MS: f64 = 50.0;
+/// Notes further away than this never match a target.
+const MAX_WINDOW_S: f64 = 0.25;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// The song waits until the right notes are played.
+    Wait,
+    /// The song runs with the metronome and timing is judged.
+    Tempo,
+    /// The app plays the passage, nothing is judged.
+    Listen,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum State {
+    Pending,
+    /// Played. The offset is known in tempo mode only; negative means early.
+    Hit(Option<f64>),
+    Missed,
+}
+
+#[derive(Clone, Debug)]
+pub struct Target {
+    pub note: Note,
+    pub state: State,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Verdict {
+    Correct,
+    /// Right pitch, with the offset from the beat in milliseconds.
+    Timed(f64),
+    Wrong {
+        played: u8,
+        expected: Option<u8>,
+    },
+}
+
+impl Verdict {
+    pub fn is_good(&self) -> bool {
+        !matches!(self, Self::Wrong { .. })
+    }
+
+    pub fn text(&self) -> String {
+        match self {
+            Self::Correct => "Richtig".to_owned(),
+            Self::Timed(ms) => timing_text(*ms),
+            Self::Wrong {
+                played,
+                expected: Some(expected),
+            } if played % 12 == expected % 12 => format!(
+                "Richtiger Ton, falsche Oktave: {} statt {}",
+                music::note_name(*played),
+                music::note_name(*expected)
+            ),
+            Self::Wrong {
+                played,
+                expected: Some(expected),
+            } => format!(
+                "{} gespielt, erwartet war {}",
+                music::note_name(*played),
+                music::note_name(*expected)
+            ),
+            Self::Wrong {
+                played,
+                expected: None,
+            } => format!("{} war hier nicht dran", music::note_name(*played)),
+        }
+    }
+}
+
+pub fn timing_text(ms: f64) -> String {
+    if ms.abs() <= PERFECT_MS {
+        "Genau im Takt".to_owned()
+    } else if ms < 0.0 {
+        format!("{:.0} ms zu früh", -ms)
+    } else {
+        format!("{ms:.0} ms zu spät")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Summary {
+    pub total: usize,
+    pub hits: usize,
+    pub wrong: usize,
+    pub missed: usize,
+    /// Average offset from the beat; negative means early. None without timing.
+    pub mean_ms: Option<f64>,
+    /// Average absolute deviation around the mean.
+    pub spread_ms: Option<f64>,
+    /// Pitches with the most mistakes, worst first.
+    pub trouble: Vec<u8>,
+}
+
+impl Summary {
+    /// Share of correct notes, with wrong extra notes counting against the player.
+    pub fn percent(&self) -> u32 {
+        let all = self.total + self.wrong;
+        if all == 0 {
+            return 0;
+        }
+        (self.hits as f64 / all as f64 * 100.0).round() as u32
+    }
+
+    /// One concrete recommendation for the next attempt.
+    pub fn advice(&self) -> String {
+        let trouble: Vec<String> = self.trouble.iter().map(|p| music::note_name(*p)).collect();
+        if self.percent() < 80 && self.mean_ms.is_some() {
+            return "Nimm das Tempo zurück oder üb den Abschnitt zuerst im Warte-Modus.".to_owned();
+        }
+        if !trouble.is_empty() && self.percent() < 95 {
+            return format!("Achte besonders auf {}.", trouble.join(", "));
+        }
+        match (self.mean_ms, self.spread_ms) {
+            (Some(mean), _) if mean < -PERFECT_MS => {
+                "Du eilst voraus. Warte bewusst auf den Klick.".to_owned()
+            }
+            (Some(mean), _) if mean > PERFECT_MS => "Du kommst durchgehend etwas spät. Wenn sich \
+                 dein Spiel richtig anfühlt, stell den Timing-Ausgleich nach."
+                .to_owned(),
+            (Some(_), Some(spread)) if spread > PERFECT_MS => {
+                "Die Töne stimmen, der Takt schwankt noch. Zähl laut mit.".to_owned()
+            }
+            (Some(_), _) => "Sehr sauber. Erhöh das Tempo ein wenig.".to_owned(),
+            (None, _) => "Die Töne sitzen. Spiel den Abschnitt jetzt im Takt.".to_owned(),
+        }
+    }
+}
+
+pub struct Practice {
+    pub mode: Mode,
+    pub targets: Vec<Target>,
+    pub start_beat: f64,
+    pub end_beat: f64,
+    meter: Meter,
+    seconds_per_beat: f64,
+    wrong: usize,
+    mistakes: Vec<u8>,
+}
+
+impl Practice {
+    pub fn new(
+        mode: Mode,
+        notes: Vec<Note>,
+        (start_beat, end_beat): (f64, f64),
+        meter: Meter,
+        bpm: f64,
+    ) -> Self {
+        let targets = notes
+            .into_iter()
+            .map(|note| Target {
+                note,
+                state: State::Pending,
+            })
+            .collect();
+        Self {
+            mode,
+            targets,
+            start_beat,
+            end_beat,
+            meter,
+            seconds_per_beat: 60.0 / bpm.max(1.0),
+            wrong: 0,
+            mistakes: Vec::new(),
+        }
+    }
+
+    /// Metronome pulses before the passage starts.
+    pub fn count_in_pulses(&self) -> u32 {
+        match self.mode {
+            Mode::Tempo => self.meter.pulses,
+            Mode::Wait | Mode::Listen => 0,
+        }
+    }
+
+    /// Time in seconds at which a beat of the song sounds.
+    pub fn time_of(&self, beat: f64) -> f64 {
+        let count_in = f64::from(self.count_in_pulses()) * self.meter.pulse_len;
+        (beat - self.start_beat + count_in) * self.seconds_per_beat
+    }
+
+    fn beat_at(&self, time: f64) -> f64 {
+        let count_in = f64::from(self.count_in_pulses()) * self.meter.pulse_len;
+        time / self.seconds_per_beat + self.start_beat - count_in
+    }
+
+    /// Song position in beats. In wait mode this is the next note to play.
+    pub fn position(&self, time: f64) -> f64 {
+        match self.mode {
+            Mode::Tempo | Mode::Listen => self.beat_at(time),
+            Mode::Wait => self.next_start().unwrap_or(self.end_beat),
+        }
+    }
+
+    /// Time and accent of a metronome pulse, counted from the first count-in click.
+    pub fn pulse(&self, index: u32) -> Option<(f64, bool)> {
+        let time = f64::from(index) * self.meter.pulse_len * self.seconds_per_beat;
+        let beat = self.beat_at(time);
+        // Sections start on bar lines, so the accent follows from the pulse count.
+        (beat < self.end_beat - 1e-6).then_some((time, index.is_multiple_of(self.meter.pulses)))
+    }
+
+    /// Largest accepted deviation, narrower at fast tempos so neighbours stay apart.
+    fn window(&self) -> f64 {
+        (self.seconds_per_beat * 0.45).min(MAX_WINDOW_S)
+    }
+
+    fn next_start(&self) -> Option<f64> {
+        self.targets
+            .iter()
+            .filter(|t| t.state == State::Pending)
+            .map(|t| t.note.start)
+            .reduce(f64::min)
+    }
+
+    /// Pending notes of the next chord.
+    pub fn next_targets(&self) -> impl Iterator<Item = &Target> {
+        let start = self.next_start().unwrap_or(f64::INFINITY);
+        self.targets
+            .iter()
+            .filter(move |t| t.state == State::Pending && t.note.start <= start + CHORD_EPSILON)
+    }
+
+    /// Judges a pressed key.
+    pub fn note_on(&mut self, pitch: u8, time: f64) -> Option<Verdict> {
+        match self.mode {
+            Mode::Listen => None,
+            Mode::Wait => Some(self.judge_wait(pitch)),
+            Mode::Tempo => self.judge_tempo(pitch, time),
+        }
+    }
+
+    fn judge_wait(&mut self, pitch: u8) -> Verdict {
+        let start = self.next_start().unwrap_or(f64::INFINITY);
+        let hit = self.targets.iter_mut().find(|t| {
+            t.state == State::Pending
+                && t.note.pitch == pitch
+                && t.note.start <= start + CHORD_EPSILON
+        });
+        if let Some(target) = hit {
+            target.state = State::Hit(None);
+            return Verdict::Correct;
+        }
+        let expected = self.next_targets().map(|t| t.note.pitch);
+        let expected = expected.min_by_key(|p| p.abs_diff(pitch));
+        self.register_wrong(pitch, expected)
+    }
+
+    fn judge_tempo(&mut self, pitch: u8, time: f64) -> Option<Verdict> {
+        let window = self.window();
+        // Playing along during the count-in is fine.
+        if time < self.time_of(self.start_beat) - window {
+            return None;
+        }
+        let offsets: Vec<f64> = self
+            .targets
+            .iter()
+            .map(|t| time - self.time_of(t.note.start))
+            .collect();
+        let nearest = |matches: &dyn Fn(&Target) -> bool| {
+            self.targets
+                .iter()
+                .zip(&offsets)
+                .enumerate()
+                .filter(|(_, (t, offset))| {
+                    t.state == State::Pending && offset.abs() <= window && matches(t)
+                })
+                .min_by(|(_, (_, a)), (_, (_, b))| a.abs().total_cmp(&b.abs()))
+                .map(|(index, _)| index)
+        };
+        if let Some(index) = nearest(&|t| t.note.pitch == pitch) {
+            let ms = offsets[index] * 1000.0;
+            self.targets[index].state = State::Hit(Some(ms));
+            return Some(Verdict::Timed(ms));
+        }
+        let expected = nearest(&|_| true).map(|index| self.targets[index].note.pitch);
+        Some(self.register_wrong(pitch, expected))
+    }
+
+    fn register_wrong(&mut self, played: u8, expected: Option<u8>) -> Verdict {
+        self.wrong += 1;
+        self.mistakes.extend(expected);
+        Verdict::Wrong { played, expected }
+    }
+
+    /// Marks notes as missed once their time has passed.
+    pub fn advance(&mut self, time: f64) {
+        if self.mode != Mode::Tempo {
+            return;
+        }
+        let window = self.window();
+        for index in 0..self.targets.len() {
+            let target = &self.targets[index];
+            if target.state == State::Pending && time > self.time_of(target.note.start) + window {
+                self.mistakes.push(target.note.pitch);
+                self.targets[index].state = State::Missed;
+            }
+        }
+    }
+
+    pub fn is_finished(&self, time: f64) -> bool {
+        match self.mode {
+            Mode::Wait => self.next_start().is_none(),
+            Mode::Tempo | Mode::Listen => time > self.time_of(self.end_beat) + self.window(),
+        }
+    }
+
+    pub fn summary(&self) -> Summary {
+        let count = |f: fn(&State) -> bool| self.targets.iter().filter(|t| f(&t.state)).count();
+        let offsets: Vec<f64> = self
+            .targets
+            .iter()
+            .filter_map(|t| match t.state {
+                State::Hit(offset) => offset,
+                _ => None,
+            })
+            .collect();
+        let mean = |values: &[f64]| {
+            (!values.is_empty()).then(|| values.iter().sum::<f64>() / values.len() as f64)
+        };
+        let mean_ms = mean(&offsets);
+        let spread_ms = mean_ms.and_then(|m| {
+            let deviations: Vec<f64> = offsets.iter().map(|o| (o - m).abs()).collect();
+            mean(&deviations)
+        });
+
+        let mut trouble: Vec<(usize, u8)> = Vec::new();
+        for pitch in &self.mistakes {
+            match trouble.iter_mut().find(|(_, p)| p == pitch) {
+                Some((n, _)) => *n += 1,
+                None => trouble.push((1, *pitch)),
+            }
+        }
+        trouble.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        Summary {
+            total: self.targets.len(),
+            hits: count(|s| matches!(s, State::Hit(_))),
+            wrong: self.wrong,
+            missed: count(|s| *s == State::Missed),
+            mean_ms,
+            spread_ms,
+            trouble: trouble.into_iter().take(3).map(|(_, p)| p).collect(),
+        }
+    }
+}
+
+/// Offset in milliseconds from the nearest half pulse, for free play with the metronome.
+pub fn grid_offset_ms(time: f64, pulse_seconds: f64) -> f64 {
+    let grid = pulse_seconds / 2.0;
+    (time - (time / grid).round() * grid) * 1000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::song::{parse_voice, Hand};
+
+    /// 60 bpm, so one beat is one second and the count-in lasts four seconds.
+    fn practice(mode: Mode, text: &str) -> Practice {
+        let notes = parse_voice(text, Hand::Right).unwrap();
+        let end = notes
+            .iter()
+            .map(|n| n.start + n.duration)
+            .fold(0.0, f64::max);
+        Practice::new(mode, notes, (0.0, end), Meter::FOUR_FOUR, 60.0)
+    }
+
+    #[test]
+    fn wait_mode_requires_whole_chord() {
+        let mut p = practice(Mode::Wait, "C4+E4 G4");
+        assert_eq!(p.note_on(60, 0.0), Some(Verdict::Correct));
+        assert_eq!(p.position(0.0), 0.0);
+        let wrong = p.note_on(67, 0.0);
+        assert!(matches!(
+            wrong,
+            Some(Verdict::Wrong {
+                expected: Some(64),
+                ..
+            })
+        ));
+        p.note_on(64, 0.0);
+        assert_eq!(p.position(0.0), 1.0);
+        p.note_on(67, 0.0);
+        assert!(p.is_finished(0.0));
+        let s = p.summary();
+        assert_eq!((s.hits, s.wrong, s.percent()), (3, 1, 75));
+        assert_eq!(s.trouble, vec![64]);
+    }
+
+    #[test]
+    fn tempo_mode_measures_offsets() {
+        let mut p = practice(Mode::Tempo, "C4 D4 E4 F4");
+        assert_eq!(p.note_on(60, 1.0), None, "count-in is not judged");
+        let Some(Verdict::Timed(early)) = p.note_on(60, 3.9) else {
+            panic!("expected a hit");
+        };
+        assert!((early + 100.0).abs() < 1e-6);
+        assert!(matches!(p.note_on(62, 5.02), Some(Verdict::Timed(_))));
+        let wrong = p.note_on(65, 6.0);
+        assert!(matches!(
+            wrong,
+            Some(Verdict::Wrong {
+                expected: Some(64),
+                ..
+            })
+        ));
+        p.advance(6.3);
+        assert_eq!(p.targets[2].state, State::Missed);
+        assert_eq!(p.targets[3].state, State::Pending);
+        p.advance(9.0);
+        assert!(p.is_finished(9.0));
+        let s = p.summary();
+        assert_eq!((s.hits, s.missed, s.wrong), (2, 2, 1));
+        assert!((s.mean_ms.unwrap() + 40.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn repeated_notes_match_the_nearest_target() {
+        let mut p = practice(Mode::Tempo, "C4:0.5 C4:0.5 C4:3");
+        p.note_on(60, 4.52);
+        assert_eq!(p.targets[0].state, State::Pending);
+        assert!(matches!(p.targets[1].state, State::Hit(_)));
+    }
+
+    #[test]
+    fn metronome_counts_in_and_stops_at_the_end() {
+        let p = practice(Mode::Tempo, "C4:4");
+        assert_eq!(p.pulse(0), Some((0.0, true)));
+        assert_eq!(p.pulse(5), Some((5.0, false)));
+        assert_eq!(p.pulse(8), None);
+    }
+
+    #[test]
+    fn grid_offset_is_signed() {
+        assert!((grid_offset_ms(1.03, 1.0) - 30.0).abs() < 1e-6);
+        assert!((grid_offset_ms(1.46, 1.0) + 40.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn octave_mistakes_are_explained() {
+        let verdict = Verdict::Wrong {
+            played: 72,
+            expected: Some(60),
+        };
+        assert!(verdict.text().contains("Oktave"));
+    }
+}
