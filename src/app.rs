@@ -7,6 +7,7 @@ mod view;
 
 use crate::analysis::{Outcome, Tolerance};
 use crate::lessons::Category;
+use crate::library::{self, LibraryFile, ScanResult};
 use crate::midi_input::{InputEvent, KeyEvent, MidiKeyboard};
 use crate::music::{Names, Notation};
 use crate::practice::{Mode, Practice, Summary, Verdict};
@@ -21,9 +22,10 @@ use crate::theme;
 use anyhow::{Context, Result};
 use egui::Key;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Sounds are handed to the audio thread this far ahead.
@@ -141,7 +143,14 @@ struct Saved {
     clef: ClefChoice,
     level: Level,
     best: BTreeMap<String, u32>,
+    /// Single files added to the song list.
     imported: Vec<PathBuf>,
+    /// Folders whose MIDI files are listed by subfolder.
+    folders: Vec<PathBuf>,
+    /// Groups of the song list that differ from their default state.
+    toggled_groups: BTreeSet<String>,
+    /// Voices chosen by the user for imported files.
+    voices: BTreeMap<PathBuf, Vec<usize>>,
 }
 
 impl Default for Saved {
@@ -166,15 +175,17 @@ impl Default for Saved {
             level: Level::default(),
             best: BTreeMap::new(),
             imported: Vec::new(),
+            folders: Vec::new(),
+            toggled_groups: BTreeSet::new(),
+            voices: BTreeMap::new(),
         }
     }
 }
 
 struct Entry {
-    /// None for own pieces.
+    /// None for pieces made from recordings.
     category: Option<Category>,
-    path: Option<PathBuf>,
-    song: Song,
+    song: Arc<Song>,
 }
 
 impl Entry {
@@ -182,6 +193,19 @@ impl Entry {
         self.category
             .is_some_and(|c| Category::LESSONS.contains(&c))
     }
+}
+
+/// An opened file of the song list.
+struct OpenFile {
+    path: PathBuf,
+    song: Arc<Song>,
+}
+
+/// A piece in the library, by index into `entries` or `files`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Piece {
+    Entry(usize),
+    File(usize),
 }
 
 /// A scheduled bar, used to judge free playing and to show the beat.
@@ -253,8 +277,14 @@ pub struct MiditierenApp {
     /// Indices into `entries` for the two library pages.
     lesson: usize,
     piece: usize,
+    /// Files from the user's folders, sorted by group and title.
+    files: Vec<LibraryFile>,
+    /// Shown on the song page instead of `piece`.
+    open_file: Option<OpenFile>,
+    /// Receives the files while the folders are being read.
+    scan: Option<Receiver<ScanResult>>,
     search: String,
-    scale_song: Song,
+    scale_song: Arc<Song>,
     /// Section of the current song, None for the whole song.
     section: Option<usize>,
     hands: HandFilter,
@@ -312,21 +342,13 @@ impl MiditierenApp {
     }
 
     fn without_devices(songs: Vec<(Category, Song)>, saved: Saved) -> Self {
-        let mut entries: Vec<Entry> = songs
+        let entries: Vec<Entry> = songs
             .into_iter()
             .map(|(category, song)| Entry {
                 category: Some(category),
-                path: None,
-                song,
+                song: Arc::new(song),
             })
             .collect();
-        let mut notice = None;
-        for path in &saved.imported {
-            match load_file(path) {
-                Ok(entry) => entries.push(entry),
-                Err(error) => notice = Some((format!("{error:#}"), true)),
-            }
-        }
         let seed = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(1, |d| d.as_nanos() as u64);
@@ -335,8 +357,11 @@ impl MiditierenApp {
             lesson: entries.iter().position(Entry::is_lesson).unwrap_or(0),
             piece: entries.iter().position(|e| !e.is_lesson()).unwrap_or(0),
             entries,
+            files: Vec::new(),
+            open_file: None,
+            scan: None,
             search: String::new(),
-            scale_song: saved.scale.song(),
+            scale_song: Arc::new(saved.scale.song()),
             section: Some(0),
             hands: HandFilter::Both,
             mode: Mode::Wait,
@@ -364,10 +389,11 @@ impl MiditierenApp {
             keyboard: MidiKeyboard::default(),
             use_devices: false,
             synth: None,
-            notice,
+            notice: None,
             saved,
         };
         app.open_song();
+        app.read_folders();
         app
     }
 
@@ -380,10 +406,13 @@ impl MiditierenApp {
     }
 
     /// Song on the current page, None on pages without exercises.
-    fn song(&self) -> Option<&Song> {
+    fn song(&self) -> Option<&Arc<Song>> {
         let index = match self.page {
             Page::Lessons => self.lesson,
-            Page::Songs => self.piece,
+            Page::Songs => match &self.open_file {
+                Some(file) => return Some(&file.song),
+                None => self.piece,
+            },
             Page::Scales => return Some(&self.scale_song),
             Page::Reading | Page::Metronome | Page::Record => return None,
         };
@@ -414,6 +443,7 @@ impl MiditierenApp {
         } else {
             self.page = Page::Songs;
             self.piece = index;
+            self.open_file = None;
         }
         self.open_song();
     }
@@ -427,7 +457,7 @@ impl MiditierenApp {
     }
 
     fn update_scale(&mut self) {
-        self.scale_song = self.saved.scale.song();
+        self.scale_song = Arc::new(self.saved.scale.song());
         self.hands = HandFilter::Both;
         self.reset();
     }
@@ -539,6 +569,20 @@ impl MiditierenApp {
             "{title} | {part} | {} | {mode}",
             self.hands.label()
         ))
+    }
+
+    /// Number of sections played well for a title whose sections are not loaded.
+    fn mastered_sections(&self, title: &str) -> usize {
+        let prefix = format!("{title} | ");
+        let parts: BTreeSet<&str> = self
+            .saved
+            .best
+            .range(prefix.clone()..)
+            .take_while(|(key, _)| key.starts_with(&prefix))
+            .filter(|(_, percent)| **percent >= MASTERED_PERCENT)
+            .filter_map(|(key, _)| key[prefix.len()..].split(" | ").next())
+            .collect();
+        parts.len()
     }
 
     /// Number of sections of a song that were played well, in any mode.
@@ -924,13 +968,12 @@ impl MiditierenApp {
         };
         let song = self
             .take_as_midi(take)
-            .and_then(|bytes| song::import_midi(&take.name, &bytes));
+            .and_then(|bytes| song::import_midi(&take.name, &bytes, None));
         match song {
             Ok(song) => {
                 self.entries.push(Entry {
                     category: None,
-                    path: None,
-                    song,
+                    song: Arc::new(song),
                 });
                 self.select(self.entries.len() - 1);
             }
@@ -938,30 +981,150 @@ impl MiditierenApp {
         }
     }
 
-    fn import(&mut self, path: &Path) {
-        let known = |e: &Entry| e.path.as_deref() == Some(path);
-        if let Some(index) = self.entries.iter().position(known) {
-            self.select(index);
-            return;
-        }
-        match load_file(path) {
-            Ok(entry) => {
-                self.notice = None;
-                self.entries.push(entry);
-                self.saved.imported.push(path.to_owned());
-                self.select(self.entries.len() - 1);
+    /// Adds dropped or chosen files and folders and opens the last file.
+    fn import(&mut self, paths: &[PathBuf]) {
+        let (folders, files): (Vec<&PathBuf>, Vec<&PathBuf>) =
+            paths.iter().partition(|p| p.is_dir());
+        for path in &files {
+            let known = self.files.iter().any(|f| f.path == **path);
+            if !known {
+                self.saved.imported.push((*path).clone());
+                self.files.push(LibraryFile::single(path));
             }
-            Err(error) => self.warn(format!("{error:#}")),
+        }
+        library::sort(&mut self.files);
+        if let Some(path) = files.last() {
+            if !self.open_path(path) {
+                // A broken file is not worth keeping.
+                self.forget_file(path);
+            }
+        }
+        if !folders.is_empty() {
+            for folder in folders {
+                self.add_folder(folder);
+            }
+            self.page = Page::Songs;
+            self.open_song();
+            self.read_folders();
         }
     }
 
-    /// Removes an own piece from the list. Its file is kept.
-    fn remove(&mut self, index: usize) {
-        // Own pieces follow all built-in entries, so lesson indices stay valid.
-        let entry = self.entries.remove(index);
-        if let Some(path) = entry.path {
-            self.saved.imported.retain(|p| *p != path);
+    fn add_folder(&mut self, folder: &Path) {
+        let folders = &mut self.saved.folders;
+        if folders.iter().any(|known| folder.starts_with(known)) {
+            return;
         }
+        // A parent folder replaces the subfolders it contains.
+        folders.retain(|known| !known.starts_with(folder));
+        folders.push(folder.to_owned());
+    }
+
+    /// Lists the files of all chosen folders in the background.
+    fn read_folders(&mut self) {
+        let (folders, singles) = (self.saved.folders.clone(), self.saved.imported.clone());
+        if folders.is_empty() {
+            // Nothing to search, so there is no need for a thread.
+            self.files = library::scan_all(&[], &singles).files;
+            return;
+        }
+        let (sender, receiver) = channel();
+        std::thread::spawn(move || {
+            // The receiver is gone if another scan was started meanwhile.
+            let _ = sender.send(library::scan_all(&folders, &singles));
+        });
+        self.scan = Some(receiver);
+    }
+
+    fn poll_scan(&mut self) {
+        let Some(receiver) = &self.scan else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(result) => {
+                self.files = result.files;
+                if let Some(problem) = result.problems.into_iter().next() {
+                    self.warn(problem);
+                } else if self.files.is_empty() {
+                    self.warn("In dem Ordner sind keine MIDI-Dateien.".to_owned());
+                }
+            }
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                self.warn("Die Ordner ließen sich nicht lesen.".to_owned());
+            }
+        }
+        self.scan = None;
+    }
+
+    fn open_piece(&mut self, piece: Piece) {
+        match piece {
+            Piece::Entry(index) => self.select(index),
+            Piece::File(index) => {
+                if let Some(path) = self.files.get(index).map(|f| f.path.clone()) {
+                    self.open_path(&path);
+                }
+            }
+        }
+    }
+
+    /// Opens a MIDI file, returns false and keeps the current piece if that fails.
+    fn open_path(&mut self, path: &Path) -> bool {
+        let choice = self.saved.voices.get(path).map(Vec::as_slice);
+        match load_file(path, choice) {
+            Ok(song) => {
+                self.notice = None;
+                self.open_file = Some(OpenFile {
+                    path: path.to_owned(),
+                    song: Arc::new(song),
+                });
+                self.page = Page::Songs;
+                self.open_song();
+                true
+            }
+            Err(error) => {
+                self.warn(format!("{error:#}"));
+                false
+            }
+        }
+    }
+
+    /// Plays other voices of the opened file.
+    fn choose_voices(&mut self, choice: Vec<usize>) {
+        let Some(path) = self.open_file.as_ref().map(|f| f.path.clone()) else {
+            return;
+        };
+        self.saved.voices.insert(path.clone(), choice);
+        self.open_path(&path);
+    }
+
+    /// Removes a single file from the list. The file itself is kept.
+    fn forget_file(&mut self, path: &Path) {
+        self.saved.imported.retain(|p| p != path);
+        self.saved.voices.remove(path);
+        self.files.retain(|f| f.root.is_some() || f.path != path);
+        self.close_file(|open| open == path);
+    }
+
+    /// Removes a folder from the list. Its files are kept.
+    fn forget_folder(&mut self, root: &Path) {
+        self.saved.folders.retain(|f| f != root);
+        self.saved.voices.retain(|path, _| !path.starts_with(root));
+        self.files.retain(|f| f.root.as_deref() != Some(root));
+        self.close_file(|open| open.starts_with(root));
+        self.read_folders();
+    }
+
+    fn close_file(&mut self, matches: impl Fn(&Path) -> bool) {
+        if self.open_file.as_ref().is_some_and(|f| matches(&f.path)) {
+            self.open_file = None;
+            self.open_song();
+        }
+    }
+
+    /// Removes a piece made from a recording.
+    fn remove_entry(&mut self, index: usize) {
+        // These pieces follow all built-in entries, so lesson indices stay valid.
+        self.entries.remove(index);
         self.piece = self
             .entries
             .iter()
@@ -1007,8 +1170,9 @@ impl MiditierenApp {
         self.collect_pc_keys(ctx);
 
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
-        for path in dropped.into_iter().filter_map(|file| file.path) {
-            self.import(&path);
+        let paths: Vec<PathBuf> = dropped.into_iter().filter_map(|f| f.path).collect();
+        if !paths.is_empty() {
+            self.import(&paths);
         }
     }
 
@@ -1085,6 +1249,7 @@ impl MiditierenApp {
     fn update_ui(&mut self, ctx: &egui::Context) {
         self.collect_input(ctx);
         self.poll_export();
+        self.poll_scan();
         let now = Instant::now();
         self.tick(now);
         if let Some(run) = self.run.as_ref().filter(|_| self.song().is_some()) {
@@ -1099,7 +1264,7 @@ impl MiditierenApp {
         self.show(ctx);
         if self.run.is_some() || self.player.is_some() {
             ctx.request_repaint();
-        } else if self.recorder.is_some() || self.export.is_some() {
+        } else if self.recorder.is_some() || self.export.is_some() || self.scan.is_some() {
             ctx.request_repaint_after(Duration::from_millis(200));
         } else if self.use_devices {
             // Keeps looking for newly connected keyboards.
@@ -1122,17 +1287,17 @@ impl eframe::App for MiditierenApp {
     }
 }
 
-fn load_file(path: &Path) -> Result<Entry> {
-    let title = path
-        .file_stem()
-        .map_or_else(|| "MIDI-Datei".into(), |s| s.to_string_lossy());
-    let bytes =
-        std::fs::read(path).with_context(|| format!("\"{title}\" lässt sich nicht öffnen"))?;
-    let song = song::import_midi(&title, &bytes)
-        .with_context(|| format!("\"{title}\" lässt sich nicht importieren"))?;
-    Ok(Entry {
-        category: None,
-        path: Some(path.to_owned()),
-        song,
-    })
+fn load_file(path: &Path, voices: Option<&[usize]>) -> Result<Song> {
+    /// Real MIDI files are far smaller; anything larger is something else.
+    const MAX_BYTES: u64 = 32 * 1024 * 1024;
+    let title = library::title_of(path);
+    let open = || format!("\"{title}\" lässt sich nicht öffnen");
+    let size = std::fs::metadata(path).with_context(open)?.len();
+    anyhow::ensure!(
+        size <= MAX_BYTES,
+        "\"{title}\" ist zu groß für eine MIDI-Datei"
+    );
+    let bytes = std::fs::read(path).with_context(open)?;
+    song::import_midi(&title, &bytes, voices)
+        .with_context(|| format!("\"{title}\" lässt sich nicht importieren"))
 }

@@ -343,7 +343,7 @@ mod tests {
     #[test]
     fn midi_export_can_be_imported_again() {
         let bytes = take().to_midi(120, Instrument::Piano).unwrap();
-        let song = song::import_midi("Test", &bytes).unwrap();
+        let song = song::import_midi("Test", &bytes, None).unwrap();
         assert!((song.bpm - 120.0).abs() < 0.01);
         assert_eq!(song.notes.len(), 2);
         assert_eq!(song.notes[1].pitch, 64);

@@ -1,17 +1,18 @@
 //! Contents of the individual pages: library, exercises, scales, reading, metronome, takes.
 
 use super::view::{clock, muted, percent_color, section_title};
-use super::{HandFilter, MiditierenApp, Page};
+use super::{HandFilter, MiditierenApp, Page, Piece};
 use crate::analysis::Tolerance;
 use crate::lessons::Category;
+use crate::library::SINGLE_FILES;
 use crate::music::Names;
 use crate::practice::{timing_text, Mode};
 use crate::reading::{ClefChoice, Level, Trainer};
 use crate::rhythm::{Groove, Meter, Metronome, Subdivision};
 use crate::scales::{Hands, Pattern, ScaleKind, ScaleSetup};
-use crate::song::{Hand, Song};
+use crate::song::{Hand, Song, Voice};
 use crate::theme;
-use egui::{Align, Button, DragValue, Layout, RichText, ScrollArea, Slider, TextEdit, Ui};
+use egui::{Align, Button, Color32, DragValue, Layout, RichText, ScrollArea, Slider, TextEdit, Ui};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -35,116 +36,372 @@ fn choice<T: Copy + PartialEq>(
     *value != before
 }
 
-enum LibraryAction {
-    Open(usize),
-    Remove(usize),
+/// Longer songs get a drop-down list instead of one button per section.
+const MAX_SECTION_TABS: usize = 9;
+
+fn section_list(ui: &mut Ui, song: &Song, section: &mut Option<usize>, names: Names) {
+    let count = song.sections.len();
+    let label = |index: Option<usize>| match index.and_then(|i| song.sections.get(i)) {
+        Some(part) => names.text(&part.name),
+        None => "Ganzes Stück".to_owned(),
+    };
+    ui.horizontal(|ui| {
+        let previous = section.and_then(|i| i.checked_sub(1));
+        if ui
+            .add_enabled(previous.is_some(), Button::new("Zurück"))
+            .clicked()
+        {
+            *section = previous;
+        }
+        let options = std::iter::once(None).chain((0..count).map(Some));
+        choice(ui, "section", section, options, label);
+        let next = section.map(|i| i + 1).filter(|i| *i < count);
+        if ui
+            .add_enabled(next.is_some(), Button::new("Weiter"))
+            .clicked()
+        {
+            *section = next;
+        }
+        if let Some(index) = section {
+            ui.label(muted(format!("Abschnitt {} von {count}", *index + 1)));
+        }
+    });
 }
+
+/// Draws a list line of fixed height; long titles are cut off and shown on hover.
+fn list_row(
+    ui: &mut Ui,
+    title: &str,
+    selected: bool,
+    indent: f32,
+    badge: Option<(String, Color32)>,
+) -> egui::Response {
+    let size = egui::vec2(ui.available_width(), ROW_HEIGHT);
+    let (rect, mut response) = ui.allocate_exact_size(size, egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, title)
+    });
+    let fill = match (selected, response.hovered()) {
+        (true, _) => ui.visuals().selection.bg_fill,
+        (false, true) => theme::RAISED,
+        (false, false) => Color32::TRANSPARENT,
+    };
+    ui.painter().rect_filled(rect, 4.0, fill);
+    let mut right = rect.right() - 6.0;
+    if let Some((text, color)) = badge {
+        let drawn = ui.painter().text(
+            egui::pos2(right, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            text,
+            egui::FontId::proportional(13.0),
+            color,
+        );
+        right = drawn.left() - 8.0;
+    }
+    let left = rect.left() + indent;
+    let text = egui::WidgetText::from(title).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        right - left,
+        egui::TextStyle::Body,
+    );
+    if text.elided {
+        response = response.on_hover_text(title);
+    }
+    let y = rect.center().y - text.size().y / 2.0;
+    ui.painter().galley(egui::pos2(left, y), text, theme::TEXT);
+    response
+}
+
+fn group_row(
+    ui: &mut Ui,
+    name: &str,
+    count: usize,
+    is_open: bool,
+    roots: &[PathBuf],
+) -> Option<LibraryAction> {
+    let badge = Some((count.to_string(), theme::MUTED));
+    let response = list_row(ui, name, false, 20.0, badge);
+    // A small triangle shows whether the group is open.
+    let center = response.rect.left_center() + egui::vec2(9.0, 0.0);
+    let corners = if is_open {
+        [(-4.5, -2.5), (4.5, -2.5), (0.0, 3.5)]
+    } else {
+        [(-2.5, -4.5), (3.5, 0.0), (-2.5, 4.5)]
+    };
+    let points = corners.map(|(x, y)| center + egui::vec2(x, y)).to_vec();
+    let triangle = egui::Shape::convex_polygon(points, theme::MUTED, egui::Stroke::NONE);
+    ui.painter().add(triangle);
+    if response.clicked() {
+        return Some(LibraryAction::Toggle(name.to_owned()));
+    }
+    let mut action = None;
+    if !roots.is_empty() {
+        response.context_menu(|ui| {
+            if ui.button("Ordner neu einlesen").clicked() {
+                action = Some(LibraryAction::Refresh);
+                ui.close_menu();
+            }
+            for root in roots {
+                let label = format!("Aus der Liste entfernen: {}", root.display());
+                if ui.button(label).clicked() {
+                    action = Some(LibraryAction::RemoveFolder(root.clone()));
+                    ui.close_menu();
+                }
+            }
+        });
+    }
+    action
+}
+
+/// Line of the library list. Only visible lines are drawn, so large collections stay fast.
+enum Row {
+    Group {
+        name: String,
+        count: usize,
+        is_open: bool,
+        /// Chosen folders that contribute to the group.
+        roots: Vec<PathBuf>,
+    },
+    Piece(Piece),
+}
+
+enum LibraryAction {
+    Open(Piece),
+    Toggle(String),
+    RemoveEntry(usize),
+    RemoveFile(PathBuf),
+    RemoveFolder(PathBuf),
+    Refresh,
+}
+
+const ROW_HEIGHT: f32 = 30.0;
 
 impl MiditierenApp {
     pub(super) fn library(&mut self, ui: &mut Ui) {
         ui.add(
             TextEdit::singleline(&mut self.search)
-                .hint_text("Suchen")
+                .hint_text("Titel oder Ordner suchen")
                 .margin(egui::Margin::symmetric(8, 6))
                 .desired_width(f32::INFINITY),
         );
-        // The import button stays visible below the scrolling list.
+        // The import buttons stay visible below the scrolling list.
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             if self.page == Page::Songs {
-                let button = ui
-                    .button("MIDI-Datei öffnen …")
-                    .on_hover_text("Du kannst .mid-Dateien auch ins Fenster ziehen.");
-                if button.clicked() {
-                    self.stop();
-                    let file = rfd::FileDialog::new()
-                        .add_filter("MIDI-Dateien", &["mid", "midi"])
-                        .pick_file();
-                    if let Some(path) = file {
-                        self.import(&path);
-                    }
-                }
+                self.import_buttons(ui);
             }
             ui.with_layout(Layout::top_down_justified(Align::Min), |ui| {
-                ScrollArea::vertical().show(ui, |ui| self.library_list(ui));
+                self.library_list(ui);
             });
         });
     }
 
-    fn library_list(&mut self, ui: &mut Ui) {
-        let (current, groups) = if self.page == Page::Lessons {
-            (self.lesson, Category::LESSONS)
+    fn import_buttons(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            let folder = ui
+                .button("+ Ordner")
+                .on_hover_text("Alle MIDI-Dateien darin, nach Unterordnern gruppiert.");
+            if folder.clicked() {
+                self.stop();
+                if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                    self.import(&[path]);
+                }
+            }
+            let files = ui
+                .button("+ Dateien")
+                .on_hover_text("Du kannst Dateien und Ordner auch ins Fenster ziehen.");
+            if files.clicked() {
+                self.stop();
+                let paths = rfd::FileDialog::new()
+                    .add_filter("MIDI-Dateien", &["mid", "midi", "kar"])
+                    .pick_files();
+                if let Some(paths) = paths {
+                    self.import(&paths);
+                }
+            }
+        });
+        if self.scan.is_some() {
+            ui.label(muted("Ordner werden gelesen …"));
+        }
+    }
+
+    fn is_group_open(&self, name: &str, open_by_default: bool) -> bool {
+        open_by_default != self.saved.toggled_groups.contains(name)
+    }
+
+    /// Lines of the list for the current page, search text and folded groups.
+    fn library_rows(&self, names: Names) -> Vec<Row> {
+        let search = self.search.trim().to_lowercase();
+        let searching = !search.is_empty();
+        let songs = self.page == Page::Songs;
+        let categories = if songs {
+            Category::SONGS
         } else {
-            (self.piece, Category::SONGS)
+            Category::LESSONS
         };
+        let mut rows = Vec::new();
+        let mut add_group = |name: &str, default_open: bool, roots, pieces: Vec<Piece>| {
+            if pieces.is_empty() {
+                return;
+            }
+            // Search results are always visible.
+            let is_open = searching || self.is_group_open(name, default_open);
+            rows.push(Row::Group {
+                name: name.to_owned(),
+                count: pieces.len(),
+                is_open,
+                roots,
+            });
+            if is_open {
+                rows.extend(pieces.into_iter().map(Row::Piece));
+            }
+        };
+
+        for category in categories
+            .into_iter()
+            .map(Some)
+            .chain(songs.then_some(None))
+        {
+            let name = category.map_or("Aus Aufnahmen", Category::label);
+            let whole_group = name.to_lowercase().contains(&search);
+            let pieces = self.entries.iter().enumerate().filter(|(_, entry)| {
+                entry.category == category
+                    && (whole_group
+                        || names
+                            .text(&entry.song.title)
+                            .to_lowercase()
+                            .contains(&search))
+            });
+            let pieces = pieces.map(|(index, _)| Piece::Entry(index)).collect();
+            add_group(name, true, Vec::new(), pieces);
+        }
+        if songs {
+            let mut start = 0;
+            // Files are sorted, so equal groups are next to each other.
+            for files in self.files.chunk_by(|a, b| a.group == b.group) {
+                let name = &files[0].group;
+                let whole_group = name.to_lowercase().contains(&search);
+                let pieces = files
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, file)| whole_group || file.matches(&search))
+                    .map(|(offset, _)| Piece::File(start + offset))
+                    .collect();
+                let mut roots: Vec<PathBuf> = Vec::new();
+                for root in files.iter().filter_map(|f| f.root.as_ref()) {
+                    if !roots.contains(root) {
+                        roots.push(root.clone());
+                    }
+                }
+                add_group(name, name == SINGLE_FILES, roots, pieces);
+                start += files.len();
+            }
+        }
+        rows
+    }
+
+    fn library_list(&mut self, ui: &mut Ui) {
         let names = Names {
             notation: self.saved.notation,
             fifths: 0,
         };
-        let search = self.search.trim().to_lowercase();
-        let mut action = None;
-        let mut found = false;
-        let own = (self.page == Page::Songs).then_some(None);
-        for category in groups.into_iter().map(Some).chain(own) {
-            let matching: Vec<usize> = (0..self.entries.len())
-                .filter(|i| {
-                    let entry = &self.entries[*i];
-                    let title = names.text(&entry.song.title).to_lowercase();
-                    entry.category == category && title.contains(&search)
-                })
-                .collect();
-            if matching.is_empty() {
-                continue;
-            }
-            found = true;
-            section_title(ui, category.map_or("Eigene Stücke", Category::label));
-            for index in matching {
-                let entry = &self.entries[index];
-                let title = names.text(&entry.song.title);
-                let response = ui.selectable_label(index == current, title);
-                self.progress_badge(ui, &response, &entry.song);
-                if response.clicked() {
-                    action = Some(LibraryAction::Open(index));
-                }
-                if category.is_none() {
-                    response.context_menu(|ui| {
-                        if ui.button("Aus der Liste entfernen").clicked() {
-                            action = Some(LibraryAction::Remove(index));
-                            ui.close_menu();
-                        }
-                    });
-                }
-            }
-        }
-        if !found {
-            ui.add_space(10.0);
+        let rows = self.library_rows(names);
+        if rows.is_empty() {
             ui.label(muted("Nichts gefunden."));
+            return;
         }
+        let mut action = None;
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ScrollArea::vertical().auto_shrink(false).show_rows(
+            ui,
+            ROW_HEIGHT,
+            rows.len(),
+            |ui, visible| {
+                for row in &rows[visible] {
+                    let clicked = match row {
+                        Row::Group {
+                            name,
+                            count,
+                            is_open,
+                            roots,
+                        } => group_row(ui, name, *count, *is_open, roots),
+                        Row::Piece(piece) => self.piece_row(ui, *piece, names),
+                    };
+                    action = clicked.or(action.take());
+                }
+            },
+        );
         match action {
-            Some(LibraryAction::Open(index)) => self.select(index),
-            Some(LibraryAction::Remove(index)) => self.remove(index),
+            Some(LibraryAction::Open(piece)) => self.open_piece(piece),
+            Some(LibraryAction::Toggle(name)) => {
+                let toggled = &mut self.saved.toggled_groups;
+                if !toggled.remove(&name) {
+                    toggled.insert(name);
+                }
+            }
+            Some(LibraryAction::RemoveEntry(index)) => self.remove_entry(index),
+            Some(LibraryAction::RemoveFile(path)) => self.forget_file(&path),
+            Some(LibraryAction::RemoveFolder(root)) => self.forget_folder(&root),
+            Some(LibraryAction::Refresh) => self.read_folders(),
             None => {}
         }
     }
 
-    /// Shows how many sections are learned at the right edge of a list entry.
-    fn progress_badge(&self, ui: &Ui, response: &egui::Response, song: &Song) {
-        let done = self.mastered(song);
-        if done == 0 {
-            return;
+    fn piece_row(&self, ui: &mut Ui, piece: Piece, names: Names) -> Option<LibraryAction> {
+        let open_path = self.open_file.as_ref().map(|f| &f.path);
+        let (title, selected, badge, removal) = match piece {
+            Piece::Entry(index) => {
+                let entry = &self.entries[index];
+                let selected = if self.page == Page::Lessons {
+                    index == self.lesson
+                } else {
+                    index == self.piece && open_path.is_none()
+                };
+                let removal = entry
+                    .category
+                    .is_none()
+                    .then_some(LibraryAction::RemoveEntry(index));
+                let badge = self.progress_badge(&entry.song);
+                (names.text(&entry.song.title), selected, badge, removal)
+            }
+            Piece::File(index) => {
+                let file = &self.files[index];
+                let done = self.mastered_sections(&file.title);
+                let badge = (done > 0).then(|| (format!("{done} geschafft"), theme::RIGHT_HAND));
+                let removal = file
+                    .root
+                    .is_none()
+                    .then(|| LibraryAction::RemoveFile(file.path.clone()));
+                let selected = open_path == Some(&file.path);
+                (file.title.clone(), selected, badge, removal)
+            }
+        };
+        let response = list_row(ui, &title, selected, 20.0, badge);
+        if response.clicked() {
+            return Some(LibraryAction::Open(piece));
         }
+        let mut action = None;
+        if let Some(removal) = removal {
+            response.context_menu(|ui| {
+                if ui.button("Aus der Liste entfernen").clicked() {
+                    action = Some(removal);
+                    ui.close_menu();
+                }
+            });
+        }
+        action
+    }
+
+    /// Learned sections of a song, None before the first success.
+    fn progress_badge(&self, song: &Song) -> Option<(String, Color32)> {
+        let done = self.mastered(song);
         let total = song.sections.len();
         let color = if done == total {
             theme::GOOD
         } else {
             theme::RIGHT_HAND
         };
-        ui.painter().text(
-            response.rect.right_center() - egui::vec2(6.0, 0.0),
-            egui::Align2::RIGHT_CENTER,
-            format!("{done}/{total}"),
-            egui::FontId::proportional(13.0),
-            color,
-        );
+        (done > 0).then(|| (format!("{done}/{total}"), color))
     }
 
     pub(super) fn page_header(&mut self, ui: &mut Ui) {
@@ -168,8 +425,39 @@ impl MiditierenApp {
             ui.label(muted(format!("{}-Takt", song.meter.label())));
         });
         ui.label(muted(names.text(&song.intro)));
+        self.voice_choice(ui, &song);
         ui.add_space(4.0);
         self.exercise_controls(ui, &song);
+    }
+
+    /// Lets the user pick the instruments of a file with several voices.
+    fn voice_choice(&mut self, ui: &mut Ui, song: &Song) {
+        if song.voices.len() < 2 || self.open_file.is_none() {
+            return;
+        }
+        let selected = |voices: &[Voice]| -> Vec<usize> {
+            let voices = voices.iter().enumerate();
+            voices.filter(|(_, v)| v.selected).map(|(i, _)| i).collect()
+        };
+        let before = selected(&song.voices);
+        let mut voices = song.voices.clone();
+        ui.horizontal(|ui| {
+            ui.label("Gespielte Stimmen");
+            let label = format!("{} von {}", before.len(), voices.len());
+            ui.menu_button(label, |ui| {
+                ui.label(muted("Welche Instrumente der Datei möchtest du spielen?"));
+                ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                    for voice in &mut voices {
+                        ui.checkbox(&mut voice.selected, &voice.label);
+                    }
+                });
+            });
+        });
+        let after = selected(&voices);
+        // At least one voice has to remain.
+        if after != before && !after.is_empty() {
+            self.choose_voices(after);
+        }
     }
 
     fn scale_header(&mut self, ui: &mut Ui) {
@@ -214,14 +502,18 @@ impl MiditierenApp {
     fn exercise_controls(&mut self, ui: &mut Ui, song: &Song) {
         let names = self.names();
         let mut section = self.section;
-        ui.horizontal_wrapped(|ui| {
-            for (index, part) in song.sections.iter().enumerate() {
-                ui.selectable_value(&mut section, Some(index), names.text(&part.name));
-            }
-            if song.sections.len() > 1 {
-                ui.selectable_value(&mut section, None, "Ganzes Stück");
-            }
-        });
+        if song.sections.len() > MAX_SECTION_TABS {
+            section_list(ui, song, &mut section, names);
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                for (index, part) in song.sections.iter().enumerate() {
+                    ui.selectable_value(&mut section, Some(index), names.text(&part.name));
+                }
+                if song.sections.len() > 1 {
+                    ui.selectable_value(&mut section, None, "Ganzes Stück");
+                }
+            });
+        }
         if section != self.section {
             self.section = section;
             self.reset();
