@@ -4,7 +4,7 @@ use crate::music::{self, Names};
 use crate::pdf::{self, Canvas, Font, PAGE};
 use crate::reading::Clef;
 use crate::score::{Bar, Event, Score, QUARTER};
-use crate::song::Song;
+use crate::song::{transposition_text, Song};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -250,6 +250,11 @@ impl Engraver<'_> {
         let x = MARGIN + note.width + 2.0;
         let text = format!("{dot} = {bpm:.0}");
         self.text.text(page, &text, 10.0, x, baseline);
+        if song.transposed != 0 {
+            let text = format!("Transponiert: {}", transposition_text(song.transposed));
+            let x = RIGHT - self.text.width(&text, 10.0);
+            self.text.text(page, &text, 10.0, x, baseline);
+        }
         baseline + 2.0 * S
     }
 
@@ -1070,7 +1075,7 @@ fn draw_flag(canvas: &mut Canvas, x: f32, y: f32, inward: f32) {
 mod tests {
     use super::*;
     use crate::lessons;
-    use crate::music::Notation;
+    use crate::music::{Accidentals, Notation};
     use crate::song::Hand;
 
     fn names(song: &Song) -> Names {
@@ -1171,6 +1176,15 @@ mod tests {
         for (index, (_, song)) in lessons::built_in().unwrap().into_iter().enumerate() {
             let bytes = sheet_pdf(&song, names(&song), options).unwrap();
             std::fs::write(format!("target/sheets/{index:02}.pdf"), bytes).unwrap();
+        }
+        let tannenbaum = lessons::built_in().unwrap().remove(62).1;
+        for (name, semitones, accidentals) in [
+            ("sharps", 0, Accidentals::Sharps),
+            ("up", 4, Accidentals::Flats),
+        ] {
+            let song = tannenbaum.variant(semitones, accidentals);
+            let bytes = sheet_pdf(&song, names(&song), PrintOptions::default()).unwrap();
+            std::fs::write(format!("target/sheets/{name}.pdf"), bytes).unwrap();
         }
         let song = dense_song();
         let bytes = sheet_pdf(&song, names(&song), PrintOptions::default()).unwrap();

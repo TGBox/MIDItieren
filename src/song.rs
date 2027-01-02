@@ -1,7 +1,7 @@
 //! Song model, the compact text notation for built-in songs, and MIDI file import.
 
 use crate::fingering;
-use crate::music;
+use crate::music::{self, Accidentals};
 use crate::rhythm::{Groove, Meter};
 use anyhow::{bail, Context, Result};
 use midly::{MetaMessage, MidiMessage, Smf, Timing, TrackEventKind};
@@ -109,6 +109,8 @@ pub struct Song {
     pub fifths: i32,
     /// Center for spelling tones, see [`music::spell`]. Usually equals `fifths`.
     pub spelling: i32,
+    /// Semitones between the original and this version.
+    pub transposed: i32,
     /// Drum pattern that suits the song.
     pub groove: Groove,
     /// Show sheet music instead of falling notes by default.
@@ -131,11 +133,71 @@ impl Song {
         self.notes.iter().any(|n| n.hand == hand)
     }
 
+    /// Semitones by which the song can be moved without leaving the piano.
+    pub fn transpositions(&self) -> std::ops::RangeInclusive<i32> {
+        const PIANO: (i32, i32) = (21, 108);
+        const OCTAVE: i32 = 12;
+        let pitches = || self.notes.iter().map(|n| i32::from(n.pitch));
+        let down = pitches().min().map_or(0, |low| (PIANO.0 - low).min(0));
+        let up = pitches().max().map_or(0, |high| (PIANO.1 - high).max(0));
+        down.max(-OCTAVE)..=up.min(OCTAVE)
+    }
+
+    /// The song in another key or written with other accidentals. Explanations that
+    /// would no longer be true are replaced by generated ones.
+    pub fn variant(&self, semitones: i32, accidentals: Accidentals) -> Self {
+        let range = self.transpositions();
+        let semitones = semitones.clamp(*range.start(), *range.end());
+        let moved = music::transpose_signature(self.fifths, semitones);
+        let shift = self.spelling - self.fifths;
+        let (fifths, spelling) = accidentals.apply(moved, moved + shift);
+        let mut song = Self {
+            fifths,
+            spelling,
+            transposed: semitones,
+            ..self.clone()
+        };
+        for note in &mut song.notes {
+            note.pitch = (i32::from(note.pitch) + semitones).clamp(0, 127) as u8;
+        }
+        if semitones % 12 != 0 {
+            // Other keys need other fingers.
+            song.notes.iter_mut().for_each(|n| n.finger = None);
+            fingering::suggest(&mut song.notes);
+        }
+
+        let old = describe(&self.notes, self.fifths);
+        let new = describe(&song.notes, spelling);
+        if self.intro.contains(&old) {
+            song.intro = self.intro.replace(&old, &new);
+        } else if semitones != 0 {
+            song.intro = format!("Transponiert: {}. {new}", transposition_text(semitones));
+        }
+        for (index, section) in self.sections.iter().enumerate() {
+            let notes = |song: &Self| -> Vec<Note> {
+                song.notes_in(section.start, section.end).cloned().collect()
+            };
+            let generated = section.explanation == describe(&notes(self), self.fifths);
+            if generated || semitones != 0 {
+                song.sections[index].explanation = describe(&notes(&song), spelling);
+            }
+        }
+        song
+    }
+
     pub fn notes_in(&self, start: f64, end: f64) -> impl Iterator<Item = &Note> {
         self.notes
             .iter()
             .filter(move |n| n.start >= start - CHORD_EPSILON && n.start < end - CHORD_EPSILON)
     }
+}
+
+/// For example "2 Halbtöne höher".
+pub fn transposition_text(semitones: i32) -> String {
+    let count = semitones.unsigned_abs();
+    let unit = if count == 1 { "Halbton" } else { "Halbtöne" };
+    let direction = if semitones < 0 { "tiefer" } else { "höher" };
+    format!("{count} {unit} {direction}")
 }
 
 /// Parses the compact notation used by the built-in songs.
@@ -344,6 +406,7 @@ pub fn import_midi(title: &str, bytes: &[u8], choice: Option<&[usize]>) -> Resul
         meter: meter.unwrap_or(Meter::FOUR_FOUR),
         fifths,
         spelling: fifths,
+        transposed: 0,
         groove: Groove::Click,
         prefers_sheet: false,
         voices: labels,
@@ -457,11 +520,11 @@ fn split_into_sections(song: &Song) -> Vec<Section> {
 }
 
 /// Describes a passage in plain German: key, range and the largest melodic jump.
-/// Tone names are in braces.
-pub fn describe(notes: &[Note], fifths: i32) -> String {
+/// Tone names are in braces, `spelling` is a center for [`music::spell`].
+pub fn describe(notes: &[Note], spelling: i32) -> String {
     let names = music::Names {
         notation: music::Notation::English,
-        fifths,
+        fifths: spelling,
     };
     let (Some(low), Some(high)) = (
         notes.iter().map(|n| n.pitch).min(),
@@ -475,7 +538,10 @@ pub fn describe(notes: &[Note], fifths: i32) -> String {
         names.note(high)
     );
     if let Some(key) = music::estimate_key(notes.iter().map(|n| (n.pitch, n.duration))) {
-        text.push_str(&format!(" Die Tonart ist vermutlich {}.", key.name));
+        text.push_str(&format!(
+            " Die Tonart ist vermutlich {}.",
+            key.name(spelling)
+        ));
     }
     let melody: Vec<&Note> = notes.iter().filter(|n| n.hand == Hand::Right).collect();
     let jump = melody
@@ -665,6 +731,47 @@ mod tests {
         let mut bytes = Vec::new();
         smf.write_std(&mut bytes).unwrap();
         assert_eq!(import_midi("x", &bytes, None).unwrap().sections.len(), 2);
+    }
+
+    #[test]
+    fn songs_can_be_transposed_and_respelled() {
+        for (_, song) in crate::lessons::built_in().unwrap() {
+            for semitones in song.transpositions() {
+                for accidentals in Accidentals::ALL {
+                    let moved = song.variant(semitones, accidentals);
+                    let pairs = || song.notes.iter().zip(&moved.notes);
+                    assert!(pairs().all(|(a, b)| {
+                        i32::from(b.pitch) == i32::from(a.pitch) + semitones && a.start == b.start
+                    }));
+                    assert!(moved.notes.iter().all(|n| n.finger.is_some()));
+                    assert!(moved.fifths.abs() <= 7, "{}", song.title);
+                }
+            }
+            let same = song.variant(0, Accidentals::Key);
+            assert_eq!((same.fifths, same.spelling), (song.fifths, song.spelling));
+            assert_eq!(same.intro, song.intro);
+            let texts = |s: &Song| -> Vec<String> {
+                s.sections.iter().map(|p| p.explanation.clone()).collect()
+            };
+            // Hand-written texts stay unless the tones move.
+            let written = texts(&song)
+                .iter()
+                .zip(texts(&same))
+                .filter(|(a, b)| *a == b)
+                .count();
+            assert!(written > 0 || song.sections.is_empty());
+        }
+    }
+
+    #[test]
+    fn transposing_stays_on_the_piano() {
+        let bytes = band(&[("Piano", Some(0), &[22, 60, 100])]);
+        let song = import_midi("x", &bytes, None).unwrap();
+        assert_eq!(song.transpositions(), -1..=8);
+        let moved = song.variant(12, Accidentals::Key);
+        assert_eq!((moved.transposed, moved.notes[2].pitch), (8, 108));
+        assert!(moved.intro.starts_with("Eigene MIDI-Datei"));
+        assert_eq!(transposition_text(-1), "1 Halbton tiefer");
     }
 
     #[test]

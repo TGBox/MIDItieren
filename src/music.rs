@@ -15,6 +15,69 @@ pub enum Notation {
     English,
 }
 
+/// How tones on black keys are written.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Accidentals {
+    /// As the key demands.
+    #[default]
+    Key,
+    Sharps,
+    Flats,
+}
+
+impl Accidentals {
+    pub const ALL: [Self; 3] = [Self::Key, Self::Sharps, Self::Flats];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Key => "Nach Tonart",
+            Self::Sharps => "Immer Kreuze (#)",
+            Self::Flats => "Immer Be (b)",
+        }
+    }
+
+    /// Turns a key signature and a center for [`spell`] into the chosen way of writing.
+    /// Keys without a usable counterpart lose their signature, and every black key
+    /// gets its own accidental.
+    pub fn apply(self, fifths: i32, spelling: i32) -> (i32, i32) {
+        /// Centers from which on all black keys are spelled with sharps or flats.
+        const ALL_SHARPS: i32 = 2;
+        const ALL_FLATS: i32 = -3;
+        const MOST_SIGNS: i32 = 7;
+        let shift = spelling - fifths;
+        match self {
+            Self::Key => (fifths, spelling),
+            Self::Sharps => {
+                let other = Some(fifths + 12).filter(|f| *f <= MOST_SIGNS);
+                let fifths = if fifths < 0 {
+                    other.unwrap_or(0)
+                } else {
+                    fifths
+                };
+                (fifths, (fifths + shift.max(0)).max(ALL_SHARPS))
+            }
+            Self::Flats => {
+                let other = Some(fifths - 12).filter(|f| *f >= -MOST_SIGNS);
+                let fifths = if fifths > 0 {
+                    other.unwrap_or(0)
+                } else {
+                    fifths
+                };
+                (fifths, (fifths + shift.min(0)).min(ALL_FLATS))
+            }
+        }
+    }
+}
+
+/// Key signature after moving all tones by semitones, with as few signs as possible.
+pub fn transpose_signature(fifths: i32, semitones: i32) -> i32 {
+    if semitones % 12 == 0 {
+        fifths
+    } else {
+        (fifths + 7 * semitones + 5).rem_euclid(12) - 5
+    }
+}
+
 const LETTERS: [char; 7] = ['C', 'D', 'E', 'F', 'G', 'A', 'B'];
 const LETTER_PITCH: [i32; 7] = [0, 2, 4, 5, 7, 9, 11];
 
@@ -243,11 +306,28 @@ pub fn chord_template(pitches: &[u8], fifths: i32) -> Option<String> {
     None
 }
 
-/// A key with its signature and a name in braces.
+/// A major or minor key with its signature.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Key {
     pub fifths: i32,
-    pub name: String,
+    root: u8,
+    is_major: bool,
+}
+
+impl Key {
+    /// Name in braces, for example `{Bb major}`. `spelling` is a center for [`spell`].
+    pub fn name(&self, spelling: i32) -> String {
+        let mode = if self.is_major { "major" } else { "minor" };
+        format!("{{{} {mode}}}", symbol(self.root, spelling))
+    }
+
+    pub fn transposed(&self, semitones: i32) -> Self {
+        Self {
+            fifths: transpose_signature(self.fifths, semitones),
+            root: (i32::from(self.root) + semitones).rem_euclid(12) as u8,
+            is_major: self.is_major,
+        }
+    }
 }
 
 /// Estimates the key from `(pitch, duration)` pairs with the Krumhansl-Kessler profiles.
@@ -280,10 +360,10 @@ pub fn estimate_key(notes: impl Iterator<Item = (u8, f64)>) -> Option<Key> {
     let (_, root, is_major) = best;
     let major_root = if is_major { root } else { (root + 3) % 12 };
     let fifths = (i32::from(major_root) * 7 + 5).rem_euclid(12) - 5;
-    let mode = if is_major { "major" } else { "minor" };
     Some(Key {
         fifths,
-        name: format!("{{{} {mode}}}", symbol(root, fifths)),
+        root,
+        is_major,
     })
 }
 
@@ -395,11 +475,50 @@ mod tests {
     fn estimates_major_and_minor_keys() {
         let key = |pitches: &[u8]| estimate_key(pitches.iter().map(|p| (*p, 1.0)));
         let c_major = key(&[60, 62, 64, 65, 67, 64, 60, 67, 60]).unwrap();
-        assert_eq!((c_major.fifths, c_major.name.as_str()), (0, "{C major}"));
+        assert_eq!((c_major.fifths, c_major.name(0).as_str()), (0, "{C major}"));
         let a_minor = key(&[57, 59, 60, 62, 64, 68, 69, 64, 60, 57, 57]).unwrap();
-        assert_eq!((a_minor.fifths, a_minor.name.as_str()), (0, "{A minor}"));
+        assert_eq!((a_minor.fifths, a_minor.name(0).as_str()), (0, "{A minor}"));
         let f_major = key(&[65, 67, 69, 70, 72, 69, 65, 72, 65]).unwrap();
-        assert_eq!((f_major.fifths, f_major.name.as_str()), (-1, "{F major}"));
+        assert_eq!(
+            (f_major.fifths, f_major.name(-1).as_str()),
+            (-1, "{F major}")
+        );
         assert_eq!(key(&[60]), None);
+        let moved = f_major.transposed(-4);
+        assert_eq!(
+            (moved.fifths, moved.name(-5)),
+            (-5, "{Db major}".to_owned())
+        );
+    }
+
+    #[test]
+    fn accidentals_can_be_chosen() {
+        for fifths in -7..=7 {
+            for shift in -3..=3 {
+                for (choice, sign) in [(Accidentals::Sharps, 1), (Accidentals::Flats, -1)] {
+                    let (signature, center) = choice.apply(fifths, fifths + shift);
+                    assert!((0..=7).contains(&(signature * sign)));
+                    for pitch in 21..=108 {
+                        let spelled = spell(pitch, center);
+                        assert_eq!(spelled.pitch(), Some(pitch));
+                        assert!(spelled.accidental * sign >= 0, "{fifths} {shift} {pitch}");
+                        assert!(!is_black(pitch) || spelled.accidental == sign || center.abs() > 3);
+                    }
+                }
+            }
+        }
+        // D flat major becomes C sharp major, F major has no counterpart.
+        assert_eq!(Accidentals::Sharps.apply(-5, -5), (7, 7));
+        assert_eq!(Accidentals::Sharps.apply(-1, -1), (0, 2));
+        assert_eq!(Accidentals::Flats.apply(6, 6), (-6, -6));
+        assert_eq!(Accidentals::Key.apply(-3, -1), (-3, -1));
+    }
+
+    #[test]
+    fn signatures_follow_a_transposition() {
+        assert_eq!(transpose_signature(0, 2), 2);
+        assert_eq!(transpose_signature(0, 3), -3);
+        assert_eq!(transpose_signature(1, -1), 6);
+        assert_eq!(transpose_signature(-6, 12), -6);
     }
 }
