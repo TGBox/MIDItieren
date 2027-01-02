@@ -8,6 +8,7 @@ use crate::rhythm::Meter;
 use crate::sheet::{self, SheetView};
 use crate::song::Hand;
 use crate::theme;
+use crate::timeline::Timeline;
 use egui::{
     pos2, vec2, Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Sense, Stroke,
     StrokeKind, Ui,
@@ -120,7 +121,7 @@ pub struct StageView<'a> {
     pub targets: &'a [Target],
     /// Pitches to highlight as the next keys to press.
     pub next: Vec<(u8, Hand)>,
-    pub meter: Meter,
+    pub timeline: &'a Timeline,
     pub start_beat: f64,
     pub end_beat: f64,
     /// Key signature for sheet music.
@@ -153,7 +154,7 @@ impl StageView<'_> {
                 position: *position,
                 start_beat: self.start_beat,
                 end_beat: self.end_beat,
-                meter: self.meter,
+                timeline: self.timeline,
                 fifths: self.fifths,
                 names: self.names,
                 show_names: *show_names,
@@ -242,30 +243,48 @@ impl StageView<'_> {
 
     /// Bar and beat lines behind the falling notes.
     fn draw_grid(&self, painter: &Painter, lane: Rect, position: f64, y_of: impl Fn(f64) -> f32) {
-        let pulse = self.meter.pulse_len;
-        let first = (position / pulse).ceil() as i64;
-        let last = ((position + VISIBLE_BEATS).min(self.end_beat) / pulse).floor() as i64;
-        for index in first..=last {
-            let is_bar = index.rem_euclid(i64::from(self.meter.pulses)) == 0;
-            let beat = index as f64 * pulse;
-            let y = y_of(beat);
-            let color = if is_bar {
-                theme::MUTED.gamma_multiply(0.6)
-            } else {
-                theme::LINE.gamma_multiply(0.7)
-            };
-            painter.hline(lane.x_range(), y, Stroke::new(1.0_f32, color));
-            if is_bar && index >= 0 && beat < self.end_beat {
-                let bar = index / i64::from(self.meter.pulses) + 1;
-                painter.text(
-                    pos2(lane.left() + 6.0, y - 2.0),
-                    Align2::LEFT_BOTTOM,
-                    format!("Takt {bar}"),
-                    FontId::proportional(12.0),
-                    theme::MUTED,
-                );
-            }
+        // Lines are also shown in the count-in before the passage.
+        let meter = self.timeline.bar_at(self.start_beat).meter;
+        let mut beat = self.start_beat - meter.pulse_len;
+        while beat >= position {
+            self.grid_line(painter, lane, y_of(beat), false);
+            beat -= meter.pulse_len;
         }
+        let from = position.max(self.start_beat);
+        let to = (position + VISIBLE_BEATS).min(self.end_beat + 1e-3);
+        for bar in self.timeline.bars(from, to) {
+            self.grid_line(painter, lane, y_of(bar.start), true);
+            for pulse in 1..bar.meter.pulses {
+                let beat = bar.start + f64::from(pulse) * bar.meter.pulse_len;
+                if beat < bar.end - 1e-6 {
+                    self.grid_line(painter, lane, y_of(beat), false);
+                }
+            }
+            if bar.start >= self.end_beat {
+                continue;
+            }
+            let mut label = format!("Takt {}", bar.index + 1);
+            let before = bar.index.checked_sub(1).map(|i| self.timeline.bar(i).meter);
+            if before.is_some_and(|meter| meter != bar.meter) {
+                label.push_str(&format!(", jetzt {}", bar.meter.label()));
+            }
+            painter.text(
+                pos2(lane.left() + 6.0, y_of(bar.start) - 2.0),
+                Align2::LEFT_BOTTOM,
+                label,
+                FontId::proportional(12.0),
+                theme::MUTED,
+            );
+        }
+    }
+
+    fn grid_line(&self, painter: &Painter, lane: Rect, y: f32, is_bar: bool) {
+        let color = if is_bar {
+            theme::MUTED.gamma_multiply(0.6)
+        } else {
+            theme::LINE.gamma_multiply(0.7)
+        };
+        painter.hline(lane.x_range(), y, Stroke::new(1.0_f32, color));
     }
 
     fn draw_keyboard(&self, painter: &Painter, rect: Rect, keys: &Keys) {

@@ -522,6 +522,28 @@ fn screenshots() {
     }
 
     let app = h.state_mut();
+    let index = index_of(app, "Menuett in {G major} (Petzold)");
+    app.select(index);
+    let mut song = (**app.original_song().unwrap()).clone();
+    song.timeline = Timeline::new(
+        vec![
+            (0.0, Meter::THREE_FOUR),
+            (3.0, Meter::TWO_FOUR),
+            (5.0, Meter::FOUR_FOUR),
+        ],
+        vec![(0.0, 90.0), (3.0, 60.0)],
+    );
+    app.variant = Some(Arc::new(song));
+    app.section = None;
+    app.mode = Mode::Tempo;
+    app.sheet = true;
+    app.reset();
+    save("changes_sheet", &mut h);
+    h.state_mut().sheet = false;
+    save("changes_falling", &mut h);
+    h.state_mut().mode = Mode::Wait;
+
+    let app = h.state_mut();
     app.select(index_of(app, "O Tannenbaum"));
     app.choose_accidentals(Accidentals::Sharps);
     save("sheet_sharps", &mut h);

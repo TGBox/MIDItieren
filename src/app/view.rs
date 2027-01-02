@@ -5,7 +5,6 @@ use crate::chart::TimingChart;
 use crate::music;
 use crate::music::Notation;
 use crate::practice::{self, Mode, Verdict};
-use crate::rhythm::Meter;
 use crate::song::Hand;
 use crate::stage::{self, BeatDisplay, KeyLabels, Lane, StageView};
 use crate::synth::Instrument;
@@ -419,7 +418,7 @@ impl MiditierenApp {
             held: &self.held,
             targets: &self.practice.targets,
             next: self.highlighted_keys(),
-            meter: song.map_or(Meter::FOUR_FOUR, |s| s.meter),
+            timeline: self.practice.timeline(),
             fifths: song.map_or(0, |s| s.fifths),
             start_beat: self.practice.start_beat,
             end_beat: self.practice.end_beat,

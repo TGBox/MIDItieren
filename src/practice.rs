@@ -4,8 +4,8 @@
 //! since the run started, which keeps it independent of the input source.
 
 use crate::music::Names;
-use crate::rhythm::Meter;
 use crate::song::{Note, CHORD_EPSILON};
+use crate::timeline::{Bar, Timeline};
 
 /// Notes this close to the beat count as exactly in time.
 pub const PERFECT_MS: f64 = 50.0;
@@ -146,8 +146,9 @@ pub struct Practice {
     pub targets: Vec<Target>,
     pub start_beat: f64,
     pub end_beat: f64,
-    meter: Meter,
-    seconds_per_beat: f64,
+    timeline: Timeline,
+    /// Played tempo relative to the original, 0.5 is half as fast.
+    speed: f64,
     wrong: usize,
     mistakes: Vec<u8>,
 }
@@ -157,8 +158,8 @@ impl Practice {
         mode: Mode,
         notes: Vec<Note>,
         (start_beat, end_beat): (f64, f64),
-        meter: Meter,
-        bpm: f64,
+        timeline: Timeline,
+        speed: f64,
     ) -> Self {
         let targets = notes
             .into_iter()
@@ -172,30 +173,48 @@ impl Practice {
             targets,
             start_beat,
             end_beat,
-            meter,
-            seconds_per_beat: 60.0 / bpm.max(1.0),
+            timeline,
+            speed: speed.max(0.01),
             wrong: 0,
             mistakes: Vec::new(),
         }
     }
 
-    /// Metronome pulses before the passage starts.
-    pub fn count_in_pulses(&self) -> u32 {
+    pub fn timeline(&self) -> &Timeline {
+        &self.timeline
+    }
+
+    /// Quarter notes before the passage starts: one bar in its meter and tempo.
+    fn count_in(&self) -> f64 {
         match self.mode {
-            Mode::Tempo => self.meter.pulses,
-            Mode::Wait | Mode::Listen => 0,
+            Mode::Tempo => self.timeline.bar_at(self.start_beat).meter.bar_len(),
+            Mode::Wait | Mode::Listen => 0.0,
         }
+    }
+
+    fn seconds_per_beat(&self, beat: f64) -> f64 {
+        60.0 / (self.timeline.bpm_at(beat) * self.speed)
     }
 
     /// Time in seconds at which a beat of the song sounds.
     pub fn time_of(&self, beat: f64) -> f64 {
-        let count_in = f64::from(self.count_in_pulses()) * self.meter.pulse_len;
-        (beat - self.start_beat + count_in) * self.seconds_per_beat
+        let start = self.start_beat;
+        let count_in = self.count_in() * self.seconds_per_beat(start);
+        if beat < start {
+            // The count-in does not follow the tempo of the bars before the passage.
+            return count_in + (beat - start) * self.seconds_per_beat(start);
+        }
+        count_in + (self.timeline.seconds(beat) - self.timeline.seconds(start)) / self.speed
     }
 
     fn beat_at(&self, time: f64) -> f64 {
-        let count_in = f64::from(self.count_in_pulses()) * self.meter.pulse_len;
-        time / self.seconds_per_beat + self.start_beat - count_in
+        let start = self.start_beat;
+        let played = time - self.count_in() * self.seconds_per_beat(start);
+        if played < 0.0 {
+            return start + played / self.seconds_per_beat(start);
+        }
+        let begin = self.timeline.seconds(start);
+        self.timeline.beat_at(begin + played * self.speed)
     }
 
     /// Song position in beats. In wait mode this is the next note to play.
@@ -206,20 +225,24 @@ impl Practice {
         }
     }
 
-    /// Start time of a bar counted from the count-in, None after the end.
-    pub fn bar_time(&self, index: u32) -> Option<f64> {
-        let time = f64::from(index) * self.meter.bar_len() * self.seconds_per_beat;
+    /// Bar counted from the count-in, which has the number zero. None after the end.
+    pub fn bar(&self, index: u32) -> Option<Bar> {
         // Sections start on bar lines, so bars and the passage stay aligned.
-        (self.beat_at(time) < self.end_beat - 1e-6).then_some(time)
-    }
-
-    pub fn seconds_per_beat(&self) -> f64 {
-        self.seconds_per_beat
+        let first = self.timeline.bar_at(self.start_beat);
+        let Some(offset) = index.checked_sub(1) else {
+            return Some(Bar {
+                start: self.start_beat - self.count_in(),
+                end: self.start_beat,
+                ..first
+            });
+        };
+        let bar = self.timeline.bar(first.index + offset);
+        (bar.start < self.end_beat - 1e-6).then_some(bar)
     }
 
     /// Largest accepted deviation, narrower at fast tempos so neighbours stay apart.
-    fn window(&self) -> f64 {
-        (self.seconds_per_beat * 0.45).min(MAX_WINDOW_S)
+    fn window(&self, beat: f64) -> f64 {
+        (self.seconds_per_beat(beat) * 0.45).min(MAX_WINDOW_S)
     }
 
     fn next_start(&self) -> Option<f64> {
@@ -264,9 +287,8 @@ impl Practice {
     }
 
     fn judge_tempo(&mut self, pitch: u8, time: f64) -> Option<Verdict> {
-        let window = self.window();
         // Playing along during the count-in is fine.
-        if time < self.time_of(self.start_beat) - window {
+        if time < self.time_of(self.start_beat) - self.window(self.start_beat) {
             return None;
         }
         let offsets: Vec<f64> = self
@@ -280,7 +302,9 @@ impl Practice {
                 .zip(&offsets)
                 .enumerate()
                 .filter(|(_, (t, offset))| {
-                    t.state == State::Pending && offset.abs() <= window && matches(t)
+                    t.state == State::Pending
+                        && offset.abs() <= self.window(t.note.start)
+                        && matches(t)
                 })
                 .min_by(|(_, (_, a)), (_, (_, b))| a.abs().total_cmp(&b.abs()))
                 .map(|(index, _)| index)
@@ -307,11 +331,13 @@ impl Practice {
         if self.mode != Mode::Tempo {
             return missed;
         }
-        let window = self.window();
         for index in 0..self.targets.len() {
             let target = &self.targets[index];
+            if target.state != State::Pending {
+                continue;
+            }
             let due = self.time_of(target.note.start);
-            if target.state == State::Pending && time > due + window {
+            if time > due + self.window(target.note.start) {
                 let pitch = target.note.pitch;
                 missed.push((pitch, due));
                 self.mistakes.push(pitch);
@@ -324,7 +350,9 @@ impl Practice {
     pub fn is_finished(&self, time: f64) -> bool {
         match self.mode {
             Mode::Wait => self.next_start().is_none(),
-            Mode::Tempo | Mode::Listen => time > self.time_of(self.end_beat) + self.window(),
+            Mode::Tempo | Mode::Listen => {
+                time > self.time_of(self.end_beat) + self.window(self.end_beat)
+            }
         }
     }
 
@@ -370,6 +398,7 @@ impl Practice {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rhythm::Meter;
     use crate::song::{parse_voice, Hand};
 
     /// 60 bpm, so one beat is one second and the count-in lasts four seconds.
@@ -379,7 +408,8 @@ mod tests {
             .iter()
             .map(|n| n.start + n.duration)
             .fold(0.0, f64::max);
-        Practice::new(mode, notes, (0.0, end), Meter::FOUR_FOUR, 60.0)
+        let timeline = Timeline::steady(Meter::FOUR_FOUR, 60.0);
+        Practice::new(mode, notes, (0.0, end), timeline, 1.0)
     }
 
     #[test]
@@ -442,9 +472,26 @@ mod tests {
     #[test]
     fn bars_cover_count_in_and_passage() {
         let p = practice(Mode::Tempo, "C4:4");
-        assert_eq!(p.bar_time(0), Some(0.0));
-        assert_eq!(p.bar_time(1), Some(4.0));
-        assert_eq!(p.bar_time(2), None);
+        let time = |index| p.bar(index).map(|b| p.time_of(b.start));
+        assert_eq!((time(0), time(1), time(2)), (Some(0.0), Some(4.0), None));
+    }
+
+    #[test]
+    fn tempo_changes_move_the_beats() {
+        let (notes, _) = parse_voice("C4:4 D4:3 E4:3", Hand::Right).unwrap();
+        let timeline = Timeline::new(
+            vec![(0.0, Meter::FOUR_FOUR), (4.0, Meter::THREE_FOUR)],
+            vec![(0.0, 60.0), (4.0, 120.0), (7.0, 60.0)],
+        );
+        let section = notes[1..].to_vec();
+        let p = Practice::new(Mode::Tempo, section, (4.0, 10.0), timeline, 0.5);
+        // Half tempo: three beats of a second count in, and later the beats get longer.
+        for (beat, time) in [(1.0, 0.0), (4.0, 3.0), (7.0, 6.0), (8.0, 8.0)] {
+            assert_eq!(p.time_of(beat), time);
+            assert_eq!(p.position(time), beat);
+        }
+        let bars: Vec<f64> = (0..).map_while(|i| p.bar(i)).map(|b| b.start).collect();
+        assert_eq!(bars, [1.0, 4.0, 7.0]);
     }
 
     #[test]

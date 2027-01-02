@@ -1,8 +1,12 @@
 # Changelog
 
+## SemVer v0.8.0
+
+- 2027-01-02 (b26c5ff): feat: follow meter and tempo changes within a song
+
 ## SemVer v0.7.1
 
-- 2027-01-02 (5de103a): fix: keep section, hands and view when the played voices change
+- 2027-01-02 (e57bcf0): fix: keep section, hands and view when the played voices change
 
 ## SemVer v0.7.0
 

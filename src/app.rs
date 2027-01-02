@@ -20,6 +20,7 @@ use crate::song::{self, transposition_text, Hand, Song};
 use crate::stage::KeyLabels;
 use crate::synth::{Instrument, Synth, TimedTone, Tone};
 use crate::theme;
+use crate::timeline::Timeline;
 use anyhow::{Context, Result};
 use egui::Key;
 use serde::{Deserialize, Serialize};
@@ -382,7 +383,13 @@ impl MiditierenApp {
             hands: HandFilter::Both,
             mode: Mode::Wait,
             sheet: false,
-            practice: Practice::new(Mode::Wait, Vec::new(), (0.0, 0.0), Meter::FOUR_FOUR, 60.0),
+            practice: Practice::new(
+                Mode::Wait,
+                Vec::new(),
+                (0.0, 0.0),
+                Timeline::steady(Meter::FOUR_FOUR, 60.0),
+                1.0,
+            ),
             run: None,
             summary: None,
             verdict: None,
@@ -549,9 +556,9 @@ impl MiditierenApp {
             .filter(|n| self.hands.allows(n.hand))
             .cloned()
             .collect();
-        let bpm = song.bpm * f64::from(self.saved.tempo_percent) / 100.0;
-        let meter = song.meter;
-        self.practice = Practice::new(self.mode, notes, (start, end), meter, bpm);
+        let speed = f64::from(self.saved.tempo_percent) / 100.0;
+        let timeline = song.timeline.clone();
+        self.practice = Practice::new(self.mode, notes, (start, end), timeline, speed);
         // While waiting, the first note is next even if the passage starts with a rest.
         self.shown_position = match self.mode {
             Mode::Wait => self.practice.position(0.0),
@@ -840,26 +847,28 @@ impl MiditierenApp {
                 let Some(song) = self.song() else {
                     return;
                 };
-                let (meter, groove) = (song.meter, song.groove);
-                while let Some(start) = self
+                let groove = song.groove;
+                while let Some(bar) = self
                     .practice
-                    .bar_time(run.next_bar)
-                    .filter(|start| *start <= horizon)
+                    .bar(run.next_bar)
+                    .filter(|bar| self.practice.time_of(bar.start) <= horizon)
                 {
                     // The count-in is always a plain click.
                     let hits = if run.next_bar == 0 {
-                        rhythm::bar_hits(meter, Groove::Click, Subdivision::None)
+                        rhythm::bar_hits(bar.meter, Groove::Click, Subdivision::None)
                     } else {
                         let groove = if self.saved.use_groove {
                             groove
                         } else {
                             Groove::Click
                         };
-                        rhythm::bar_hits(meter, groove, self.saved.practice_subdivision)
+                        rhythm::bar_hits(bar.meter, groove, self.saved.practice_subdivision)
                     };
-                    let beat = self.practice.seconds_per_beat();
+                    let hits = hits.into_iter().map(|h| (bar.start + h.offset, h.drum));
+                    // A bar may be cut short by a new meter.
+                    let hits = hits.filter(|(beat, _)| *beat < bar.end - 1e-6);
                     run.drums
-                        .extend(hits.into_iter().map(|h| (start + h.offset * beat, h.drum)));
+                        .extend(hits.map(|(beat, drum)| (self.practice.time_of(beat), drum)));
                     run.next_bar += 1;
                 }
             }

@@ -10,6 +10,7 @@ use crate::fingering;
 use crate::music;
 use crate::rhythm::{Groove, Meter};
 use crate::song::{describe, parse_voice, written_accidentals, Hand, Section, Song};
+use crate::timeline::Timeline;
 use anyhow::Result;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,8 +134,7 @@ fn build(lesson: &Lesson) -> Result<Song> {
     Ok(Song {
         title: lesson.title.to_owned(),
         intro: lesson.intro.to_owned(),
-        bpm: lesson.bpm,
-        meter: lesson.meter,
+        timeline: Timeline::steady(lesson.meter, lesson.bpm),
         fifths: lesson.fifths,
         spelling: spelling_center(lesson),
         transposed: 0,
@@ -176,7 +176,7 @@ mod tests {
     fn all_lessons_parse_and_fill_whole_bars() {
         for (_, song) in built_in().unwrap() {
             for section in &song.sections {
-                let bars = (section.end - section.start) / song.meter.bar_len();
+                let bars = (section.end - section.start) / song.timeline.first_meter().bar_len();
                 assert!(
                     (bars - bars.round()).abs() < 1e-6 && bars > 0.5,
                     "{} / {} has {bars} bars",

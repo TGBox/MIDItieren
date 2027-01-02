@@ -427,7 +427,7 @@ impl MiditierenApp {
         let names = self.names();
         ui.horizontal(|ui| {
             ui.heading(names.text(&song.title));
-            ui.label(muted(format!("{}-Takt", song.meter.label())));
+            ui.label(muted(song.meter_text()));
         });
         ui.label(muted(names.text(&song.intro)));
         self.voice_choice(ui, &song);
@@ -672,10 +672,16 @@ impl MiditierenApp {
     }
 
     fn tempo_controls(&mut self, ui: &mut Ui, song: &Song) {
-        let bpm = song.bpm * f64::from(self.saved.tempo_percent) / 100.0;
+        let start = self.practice.start_beat;
+        let bpm = song.timeline.bpm_at(start) * f64::from(self.saved.tempo_percent) / 100.0;
+        let changes = if song.timeline.changes_tempo() {
+            " am Anfang"
+        } else {
+            ""
+        };
         let slider = Slider::new(&mut self.saved.tempo_percent, 30..=130)
             .suffix(" %")
-            .text(format!("Tempo ({bpm:.0} Viertel pro Minute)"));
+            .text(format!("Tempo ({bpm:.0} Viertel pro Minute{changes})"));
         if ui.add(slider).changed() {
             self.reset();
         }
@@ -688,7 +694,7 @@ impl MiditierenApp {
         }
         self.auto_record_option(ui);
         let plain = song.groove == Groove::Click || !self.saved.use_groove;
-        if plain && song.meter.pulse_len >= 1.0 {
+        if plain && song.timeline.first_meter().pulse_len >= 1.0 {
             let value = &mut self.saved.practice_subdivision;
             choice(ui, "practice_subdivision", value, Subdivision::ALL, |s| {
                 s.label().to_owned()

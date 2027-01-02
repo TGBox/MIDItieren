@@ -1,6 +1,6 @@
 # MIDItieren
 
-![Version](https://img.shields.io/badge/version-0.7.1-blue?style=flat)
+![Version](https://img.shields.io/badge/version-0.8.0-blue?style=flat)
 
 Eine App um Klavierspielen mit einem MIDI-Keyboard zu üben.
 

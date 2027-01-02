@@ -344,7 +344,7 @@ mod tests {
     fn midi_export_can_be_imported_again() {
         let bytes = take().to_midi(120, Instrument::Piano).unwrap();
         let song = song::import_midi("Test", &bytes, None).unwrap();
-        assert!((song.bpm - 120.0).abs() < 0.01);
+        assert!((song.timeline.bpm_at(0.0) - 120.0).abs() < 0.01);
         assert_eq!(song.notes.len(), 2);
         assert_eq!(song.notes[1].pitch, 64);
         // One second at 120 bpm is two beats.

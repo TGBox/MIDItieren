@@ -22,6 +22,7 @@ mod song;
 mod stage;
 mod synth;
 mod theme;
+mod timeline;
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {

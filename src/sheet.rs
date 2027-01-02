@@ -3,9 +3,9 @@
 use crate::music::{self, Names, Spelled};
 use crate::practice::{State, Target};
 use crate::reading::{Clef, Question};
-use crate::rhythm::Meter;
 use crate::song::{Hand, CHORD_EPSILON};
 use crate::theme;
+use crate::timeline::{Bar, Timeline};
 use egui::{pos2, vec2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke};
 use std::collections::HashMap;
 
@@ -209,7 +209,7 @@ pub struct SheetView<'a> {
     pub position: f64,
     pub start_beat: f64,
     pub end_beat: f64,
-    pub meter: Meter,
+    pub timeline: &'a Timeline,
     pub fifths: i32,
     pub names: Names,
     pub show_names: bool,
@@ -280,13 +280,26 @@ impl SheetView<'_> {
         );
         painter.rect_filled(marker, 4.0, theme::RIGHT_HAND.gamma_multiply(0.28));
 
-        let bar = self.meter.bar_len();
-        let bars = ((self.end_beat - self.start_beat) / bar).ceil() as i32;
-        for index in 0..=bars {
-            let x = x_of(self.start_beat + f64::from(index) * bar) - 1.5 * space;
-            let width = if index == bars { 3.0_f32 } else { 1.2 };
-            painter.vline(x, system.clone(), Stroke::new(width, theme::INK));
+        let line_x = |beat: f64| x_of(beat) - 1.5 * space;
+        let beat_of = |x: f32| self.position + f64::from((x - playhead) / beat_width);
+        let from = beat_of(clip.left()).max(self.start_beat);
+        let to = beat_of(clip.right() + 2.0 * space).min(self.end_beat);
+        for bar in self.timeline.bars(from, to) {
+            let x = line_x(bar.start);
+            painter.vline(x, system.clone(), Stroke::new(1.2_f32, theme::INK));
+            let before = bar.index.checked_sub(1).map(|i| self.timeline.bar(i).meter);
+            if bar.start > self.start_beat && before.is_some_and(|meter| meter != bar.meter) {
+                painter.text(
+                    pos2(x, system.start() - 1.0 * space),
+                    egui::Align2::CENTER_BOTTOM,
+                    bar.meter.label(),
+                    FontId::proportional(1.8 * space),
+                    theme::INK,
+                );
+            }
         }
+        let end = Stroke::new(3.0_f32, theme::INK);
+        painter.vline(line_x(self.end_beat), system.clone(), end);
         for (hand, staff) in &staves {
             let chords = self.chords(*hand);
             self.rests(&painter, staff, &chords, x_of, clip);
@@ -294,9 +307,14 @@ impl SheetView<'_> {
         }
     }
 
+    /// Bar at a beat; the count-in shows the first bar of the passage.
+    fn bar_at(&self, beat: f64) -> Bar {
+        self.timeline.bar_at(beat.max(self.start_beat))
+    }
+
     /// Draws the numbers and returns the width they take.
     fn time_signature(&self, painter: &Painter, staves: &[(Hand, Staff)], x: f32) -> f32 {
-        let label = self.meter.label();
+        let label = self.bar_at(self.position).meter.label();
         let Some((top, bottom)) = label.split_once('/') else {
             return 0.0;
         };
@@ -340,15 +358,16 @@ impl SheetView<'_> {
         x_of: impl Fn(f64) -> f32,
         clip: Rect,
     ) {
-        let bar = self.meter.bar_len();
         let mut from = self.start_beat;
         let ends = chords.iter().map(|c| (c.start, c.start + c.duration));
         for (start, end) in ends.chain([(self.end_beat, self.end_beat)]) {
             while start - from > 0.2 {
                 // Rests never cross a bar line.
-                let in_bar = (from - self.start_beat).rem_euclid(bar);
-                let gap = (start - from).min(bar - in_bar);
-                let whole_bar = in_bar < 0.01 && (gap - bar).abs() < 0.01;
+                let bar = self.bar_at(from);
+                let length = bar.end - bar.start;
+                let gap = (start - from).min(bar.end - from);
+                let whole_bar = (from - bar.start).abs() < 0.01 && (gap - length).abs() < 0.01;
+                let middle = length / 2.0 - 0.3;
                 let length = [4.0, 2.0, 1.0, 0.5, 0.25]
                     .into_iter()
                     .find(|l| *l <= gap + 0.01)
@@ -358,7 +377,7 @@ impl SheetView<'_> {
                 } else {
                     (length, length)
                 };
-                let offset = if whole_bar { bar / 2.0 - 0.3 } else { 0.0 };
+                let offset = if whole_bar { middle } else { 0.0 };
                 let x = x_of(from + offset);
                 if clip.x_range().contains(x) {
                     staff.rest(painter, x, shown);
@@ -406,10 +425,9 @@ impl SheetView<'_> {
     ) {
         let s = staff.space;
         let middle = staff.clef.bottom_step() + 4;
-        let bar = self.meter.bar_len();
         // Accidentals stay valid until the next bar line.
         let mut active: HashMap<i32, i32> = HashMap::new();
-        let mut active_bar = -1;
+        let mut active_bar = None;
         let mut index = 0;
         while index < chords.len() {
             let group = self.beam_group(&chords[index..]);
@@ -434,7 +452,7 @@ impl SheetView<'_> {
             let stem_x = |x: f32| if up { x + 0.6 * s } else { x - 0.6 * s };
 
             for chord in members {
-                let chord_bar = ((chord.start - self.start_beat + 0.01) / bar).floor() as i32;
+                let chord_bar = Some(self.bar_at(chord.start).index);
                 if chord_bar != active_bar {
                     active.clear();
                     active_bar = chord_bar;
@@ -528,10 +546,13 @@ impl SheetView<'_> {
 
     /// Number of chords at the start of the list that share a beam.
     fn beam_group(&self, chords: &[Chord<'_>]) -> usize {
-        // Compound meters group three eighths, others one quarter.
-        let compound = self.meter.pulse_len < 1.0 && self.meter.groups[0] == 3;
-        let beat = if compound { 1.5 } else { 1.0 };
-        let beat_of = |c: &Chord<'_>| ((c.start - self.start_beat + 0.01) / beat).floor() as i64;
+        let beat_of = |c: &Chord<'_>| {
+            let bar = self.bar_at(c.start);
+            // Compound meters group three eighths, others one quarter.
+            let compound = bar.meter.pulse_len < 1.0 && bar.meter.groups[0] == 3;
+            let beat = if compound { 1.5 } else { 1.0 };
+            (bar.index, ((c.start - bar.start + 0.01) / beat) as u32)
+        };
         let Some(first) = chords.first() else {
             return 1;
         };
