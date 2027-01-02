@@ -1,8 +1,13 @@
 # Changelog
 
+## SemVer v0.5.1
+
+- 2027-01-02 (2727388): fix: ship a standalone Windows EXE without extra runtime
+
 ## SemVer v0.5.0
 
-- 2027-01-02 (c974d3c): feat: import whole MIDI folders grouped by genre
+- 2027-01-02 (b6157de): Merge pull request #5 from TGBox/claude/project-thread-9d7wmu
+- 2027-01-02 (f0140d9): feat: import whole MIDI folders grouped by genre
 
 ## SemVer v0.4.0
 

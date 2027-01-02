@@ -18,7 +18,6 @@ fn main() {
         res.set("FileDescription", file_desc);
         res.set("CompanyName", "Daniel Rösch");
         res.set("LegalCopyright", "© 2027 Daniel Rösch");
-        res.set("Comments", "daniel.roesch91@gmail.com");
         res.set_icon("assets/MIDItieren.ico");
 
         if let Err(err) = res.compile() {
