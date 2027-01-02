@@ -1,8 +1,13 @@
 # Changelog
 
+## SemVer v0.9.1
+
+- 2027-01-02 (8a625f1): fix: accept right notes that are late instead of calling them wrong
+
 ## SemVer v0.9.0
 
-- 2027-01-02 (bd665d2): feat: keep timing analyses and show progress over time
+- 2027-01-02 (37442a4): Merge pull request #9 from TGBox/claude/project-thread-9d7wmu
+- 2027-01-02 (11ec249): feat: keep timing analyses and show progress over time
 
 ## SemVer v0.8.0
 
