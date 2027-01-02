@@ -1,6 +1,6 @@
 # MIDItieren
 
-![Version](https://img.shields.io/badge/version-0.5.1-blue?style=flat)
+![Version](https://img.shields.io/badge/version-0.6.0-blue?style=flat)
 
 Eine App um Klavierspielen mit einem MIDI-Keyboard zu üben.
 
@@ -16,6 +16,7 @@ Eine App um Klavierspielen mit einem MIDI-Keyboard zu üben.
 - **Aufnahme**: speichern als MIDI oder WAV, anhören oder direkt als Übung öffnen.
 - **Taktanalyse**: *Mitschneiden* nimmt Durchgänge mit Metronom oder im Modus *Im Takt* auf. Danach siehst du, wie viele Töne genau auf dem Schlag lagen, zu früh, zu spät, falsch oder ausgelassen waren.
 - **Eigene MIDI-Sammlung**: ganze Ordner hinzufügen, Unterordner werden zu aufklappbaren Genre-Gruppen. Die Suche findet Titel und Ordner. Bei Dateien mit vielen Instrumenten wählst du aus, welche Stimmen du spielst.
+- **Notenblätter zum Drucken**: *Als PDF* speichert jedes Stück als A4-Notenblatt, auf Wunsch mit Notennamen und Fingersatz. Das geht auch mit importierten MIDI-Dateien. Der Export braucht Windows.
 - **Zehn Klänge** und umschaltbare Notennamen (deutsch oder englisch).
 
 Der Audio-Eingang (Tonerkennung per Mikrofon oder Line-In) ist noch nicht enthalten.
@@ -28,7 +29,7 @@ Die Datei ist nicht signiert. Meldet sich Windows SmartScreen, auf *Weitere Info
 
 ## Voraussetzungen
 
-- Aktuelles stabiles Rust (`rustup` empfohlen, mindestens 1.87)
+- Aktuelles stabiles Rust (`rustup` empfohlen, mindestens 1.88)
 - Unter Linux zusätzlich `libasound2-dev`
 
 ## Setup & Ausführen

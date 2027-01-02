@@ -1,8 +1,13 @@
 # Changelog
 
+## SemVer v0.6.0
+
+- 2027-01-02 (3b81e99): feat: export songs as printable sheet music in PDF
+
 ## SemVer v0.5.1
 
-- 2027-01-02 (2727388): fix: ship a standalone Windows EXE without extra runtime
+- 2027-01-02 (d824f24): Merge pull request #6 from TGBox/claude/project-thread-9d7wmu
+- 2027-01-02 (ec728fd): fix: ship a standalone Windows EXE without extra runtime
 
 ## SemVer v0.5.0
 
