@@ -5,15 +5,16 @@ mod pages;
 mod tests;
 mod view;
 
-use crate::analysis::{Outcome, Tolerance};
+use crate::analysis::{Analysis, Outcome, Tolerance};
 use crate::engrave::{self, PrintOptions};
+use crate::history::History;
 use crate::lessons::Category;
 use crate::library::{self, LibraryFile, ScanResult};
 use crate::midi_input::{InputEvent, KeyEvent, MidiKeyboard};
 use crate::music::{Accidentals, Names, Notation};
 use crate::practice::{Mode, Practice, Summary, Verdict};
 use crate::reading::{ClefChoice, Level, Trainer};
-use crate::recording::{Action, Recorder, Take};
+use crate::recording::{Action, PlayContext, Recorder, Take};
 use crate::rhythm::{self, Drum, Groove, Meter, Metronome, Subdivision};
 use crate::scales::ScaleSetup;
 use crate::song::{self, transposition_text, Hand, Song};
@@ -30,6 +31,8 @@ use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// Window title and name of the folder for settings.
+pub const APP_NAME: &str = "MIDItieren";
 /// Sounds are handed to the audio thread this far ahead.
 const LOOKAHEAD_S: f64 = 0.15;
 const START_DELAY: Duration = Duration::from_millis(250);
@@ -66,16 +69,18 @@ enum Page {
     Reading,
     Metronome,
     Record,
+    History,
 }
 
 impl Page {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Lessons,
         Self::Songs,
         Self::Scales,
         Self::Reading,
         Self::Metronome,
         Self::Record,
+        Self::History,
     ];
 
     fn label(self) -> &'static str {
@@ -86,6 +91,7 @@ impl Page {
             Self::Reading => "Noten lesen",
             Self::Metronome => "Metronom",
             Self::Record => "Spielen & Aufnehmen",
+            Self::History => "Verlauf",
         }
     }
 
@@ -317,6 +323,11 @@ pub struct MiditierenApp {
     auto_recording: bool,
     /// Name of the take whose timing analysis is open.
     analysed: Option<String>,
+    history: History,
+    /// Exercise shown on the history page, None for the latest one.
+    history_exercise: Option<String>,
+    /// Session whose notes are shown on the history page.
+    history_session: Option<i64>,
     takes: Vec<Take>,
     take_count: u32,
     player: Option<Player>,
@@ -345,6 +356,12 @@ impl MiditierenApp {
         theme::apply(&cc.egui_ctx);
         let mut app = Self::without_devices(songs, saved);
         app.use_devices = true;
+        if let Some(folder) = eframe::storage_dir(APP_NAME) {
+            match History::load(folder.join("analysen.jsonl")) {
+                Ok(history) => app.history = history,
+                Err(error) => app.warn(format!("{error:#}")),
+            }
+        }
         match Synth::new() {
             Ok(synth) => {
                 synth.set_volume(app.saved.volume);
@@ -399,6 +416,9 @@ impl MiditierenApp {
             recorder: None,
             auto_recording: false,
             analysed: None,
+            history: History::default(),
+            history_exercise: None,
+            history_session: None,
             takes: Vec::new(),
             take_count: 0,
             player: None,
@@ -443,7 +463,7 @@ impl MiditierenApp {
                 None => self.piece,
             },
             Page::Scales => return Some(&self.scale_song),
-            Page::Reading | Page::Metronome | Page::Record => return None,
+            Page::Reading | Page::Metronome | Page::Record | Page::History => return None,
         };
         self.entries.get(index).map(|entry| &entry.song)
     }
@@ -581,21 +601,30 @@ impl MiditierenApp {
     }
 
     /// Describes what is being played, for the analysis of a recording.
-    fn run_context(&self) -> (String, i32) {
+    fn run_context(&self) -> PlayContext {
         let Some(song) = self.song() else {
             let metronome = &self.saved.metronome;
             let meter = metronome.meter().label();
-            let text = format!("Metronom, {meter}, {} Viertel pro Minute", metronome.bpm);
-            return (text, 0);
+            return PlayContext {
+                exercise: format!("Metronom, {meter}"),
+                tempo: format!("{} Viertel pro Minute", metronome.bpm),
+                spelling: 0,
+            };
         };
         let part = self.section.and_then(|i| song.sections.get(i));
         let part = part.map_or("Ganzes Stück", |s| s.name.as_str());
-        let percent = self.saved.tempo_percent;
-        let mut text = format!("{}, {part}, {percent} % Tempo", song.title);
-        if song.transposed != 0 {
-            text.push_str(&format!(", {}", transposition_text(song.transposed)));
+        let mut exercise = format!("{}, {part}", song.title);
+        if let HandFilter::Only(_) = self.hands {
+            exercise.push_str(&format!(", {}", self.hands.label()));
         }
-        (text, song.spelling)
+        if song.transposed != 0 {
+            exercise.push_str(&format!(", {}", transposition_text(song.transposed)));
+        }
+        PlayContext {
+            exercise,
+            tempo: format!("{} % Tempo", self.saved.tempo_percent),
+            spelling: song.spelling,
+        }
     }
 
     /// Stops exercises, the metronome and playback. A manual recording continues.
@@ -611,7 +640,7 @@ impl MiditierenApp {
     }
 
     fn toggle(&mut self) {
-        if self.page == Page::Reading {
+        if matches!(self.page, Page::Reading | Page::History) {
             return;
         }
         if self.run.is_some() {
@@ -959,14 +988,49 @@ impl MiditierenApp {
         let name = format!("Aufnahme {}", self.take_count + 1);
         match recorder.finish(name.clone(), Instant::now()) {
             Some(take) => {
+                let kept = take.analysis.clone().map_or(Ok(()), |a| self.keep(a));
                 self.take_count += 1;
                 self.takes.push(take);
                 let page = Page::Record.label();
-                self.inform(format!("{name} liegt unter \"{page}\" bereit."));
+                match kept {
+                    Ok(()) => self.inform(format!("{name} liegt unter \"{page}\" bereit.")),
+                    Err(error) => self.warn(format!("{error:#}")),
+                }
             }
             // Stopping a run without playing needs no message.
             None if automatic => {}
             None => self.inform("Nichts aufgenommen, es wurde keine Taste gespielt.".to_owned()),
+        }
+    }
+
+    /// Adds an analysis to the history.
+    fn keep(&mut self, analysis: Analysis) -> Result<()> {
+        /// Runs that were stopped right away say nothing about progress.
+        const MIN_NOTES: usize = 5;
+        if analysis.marks.len() < MIN_NOTES {
+            return Ok(());
+        }
+        self.history_exercise = Some(analysis.exercise.clone());
+        self.history_session = None;
+        self.history.add(analysis, chrono::Local::now())
+    }
+
+    /// Exercise whose progress is shown.
+    fn shown_exercise(&self) -> Option<String> {
+        let chosen = self.history_exercise.as_ref();
+        let chosen = chosen.filter(|e| self.history.of(e).next().is_some());
+        chosen.cloned().or_else(|| {
+            let exercises = self.history.exercises();
+            exercises.first().map(|a| a.exercise.clone())
+        })
+    }
+
+    /// Analysis whose notes are shown on the current page.
+    fn shown_analysis(&self) -> Option<&Analysis> {
+        match self.page {
+            Page::Record => self.analysed_take()?.1.analysis.as_ref(),
+            Page::History => Some(&self.history.get(self.history_session?)?.analysis),
+            _ => None,
         }
     }
 

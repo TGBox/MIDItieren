@@ -605,7 +605,10 @@ mod tests {
             .iter()
             .map(|b| lengths(&b.staves[0][0]))
             .collect();
-        assert_eq!(written, ["96", "72~", "72", "36 36", "72", "36~ 12 -12 -12"]);
+        assert_eq!(
+            written,
+            ["96", "72~", "72", "36 36", "72", "36~ 12 -12 -12"]
+        );
         let meters: Vec<bool> = score.bars.iter().map(|b| b.new_meter.is_some()).collect();
         assert_eq!(meters, [true, true, false, true, false, false]);
         let tempos: Vec<Option<f64>> = score

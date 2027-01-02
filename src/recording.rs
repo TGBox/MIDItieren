@@ -33,7 +33,17 @@ pub struct Recorder {
     pedal: bool,
     /// Judged notes with the moment they were played or due.
     marks: Vec<(Instant, u8, Outcome)>,
-    context: Option<(String, i32)>,
+    context: Option<PlayContext>,
+}
+
+/// Describes what is being played while recording.
+#[derive(Clone, Debug)]
+pub struct PlayContext {
+    /// May contain tone names in braces.
+    pub exercise: String,
+    pub tempo: String,
+    /// Spelling center for note names.
+    pub spelling: i32,
 }
 
 impl Recorder {
@@ -72,13 +82,16 @@ impl Recorder {
     }
 
     /// Adds a judged note for the timing analysis. `context` names what is being played.
-    pub fn judge(&mut self, at: Instant, pitch: u8, outcome: Outcome, context: (String, i32)) {
+    pub fn judge(&mut self, at: Instant, pitch: u8, outcome: Outcome, context: PlayContext) {
         const MORE: &str = " und weitere";
         self.marks.push((at, pitch, outcome));
         match &mut self.context {
             None => self.context = Some(context),
-            Some((known, _)) if *known != context.0 && !known.ends_with(MORE) => {
-                known.push_str(MORE);
+            Some(known)
+                if (&known.exercise, &known.tempo) != (&context.exercise, &context.tempo)
+                    && !known.exercise.ends_with(MORE) =>
+            {
+                known.exercise.push_str(MORE);
             }
             Some(_) => {}
         }
@@ -119,9 +132,10 @@ impl Recorder {
             })
             .collect();
         marks.sort_by(|a, b| a.time.total_cmp(&b.time));
-        let analysis = self.context.map(|(context, spelling)| Analysis {
-            context,
-            spelling,
+        let analysis = self.context.map(|context| Analysis {
+            exercise: context.exercise,
+            tempo: context.tempo,
+            spelling: context.spelling,
             marks,
         });
         Some(Take {

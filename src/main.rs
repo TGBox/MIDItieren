@@ -6,6 +6,7 @@ mod app;
 mod chart;
 mod engrave;
 mod fingering;
+mod history;
 mod lessons;
 mod library;
 mod midi_input;
@@ -28,11 +29,11 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1360.0, 860.0])
-            .with_min_inner_size([1080.0, 680.0]),
+            .with_min_inner_size([1250.0, 680.0]),
         ..Default::default()
     };
     eframe::run_native(
-        "MIDItieren",
+        app::APP_NAME,
         options,
         Box::new(|cc| {
             let songs = lessons::built_in()?;

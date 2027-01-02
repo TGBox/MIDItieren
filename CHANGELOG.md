@@ -1,8 +1,12 @@
 # Changelog
 
+## SemVer v0.9.0
+
+- 2027-01-02 (bd665d2): feat: keep timing analyses and show progress over time
+
 ## SemVer v0.8.0
 
-- 2027-01-02 (b26c5ff): feat: follow meter and tempo changes within a song
+- 2027-01-02 (3ddbc04): feat: follow meter and tempo changes within a song
 
 ## SemVer v0.7.1
 

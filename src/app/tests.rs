@@ -209,6 +209,36 @@ fn sheet_music_is_saved_as_pdf() {
     assert!(matches!(&app.notice, Some((text, false)) if text.starts_with("Das Notenblatt")));
 }
 
+#[test]
+fn analyses_are_kept_in_the_history() {
+    let mut app = app();
+    for _ in 0..2 {
+        play_recorded_section(&mut app);
+    }
+    assert_eq!(app.history.sessions.len(), 2);
+    let exercise = app.shown_exercise().unwrap();
+    assert!(
+        exercise.starts_with("1. Fünf Finger, fünf Töne, "),
+        "{exercise}"
+    );
+    assert_eq!(app.history.of(&exercise).count(), 2);
+
+    app.open_page(Page::History);
+    assert!(app.shown_analysis().is_none());
+    let latest = app.history.sessions[1].at;
+    app.history_session = Some(latest);
+    assert_eq!(app.shown_analysis().unwrap().marks.len(), 6);
+    app.history.remove(latest).unwrap();
+    assert!(app.shown_analysis().is_none());
+
+    // Another tempo is the same exercise, a single hand is not.
+    app.open_page(Page::Lessons);
+    app.saved.tempo_percent = 90;
+    assert_eq!(app.run_context().exercise, exercise);
+    app.hands = HandFilter::Only(Hand::Right);
+    assert_ne!(app.run_context().exercise, exercise);
+}
+
 /// A file with a melody of eight bars, a bass in the last four and a low second melody.
 fn three_voices() -> Vec<u8> {
     use midly::{Format, Header, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind};
@@ -520,6 +550,31 @@ fn screenshots() {
         app.reset();
         save(name, &mut h);
     }
+
+    let app = h.state_mut();
+    let day = chrono::Duration::days(1);
+    for index in 0..14u32 {
+        let marks = (0..40).map(|note| crate::analysis::Mark {
+            time: f64::from(note) * 0.6,
+            pitch: 60 + (note % 5) as u8,
+            outcome: Outcome::Timed(
+                f64::from((note * 37 + index * 11) % 130) - f64::from(index) * 4.0,
+            ),
+        });
+        let analysis = Analysis {
+            exercise: "Menuett in {G major} (Petzold), Takte 1 bis 4".to_owned(),
+            tempo: format!("{} % Tempo", 60 + index * 2),
+            spelling: 1,
+            marks: marks.collect(),
+        };
+        let at = chrono::Local::now() - day * (20 - index as i32);
+        app.history.add(analysis, at).unwrap();
+    }
+    app.open_page(Page::History);
+    save("history", &mut h);
+    let app = h.state_mut();
+    app.history_session = app.history.sessions.last().map(|s| s.at);
+    save("history_notes", &mut h);
 
     let app = h.state_mut();
     let index = index_of(app, "Menuett in {G major} (Petzold)");

@@ -1,6 +1,6 @@
 //! Drawing of the falling notes, the piano keyboard and the timing meter.
 
-use crate::chart::TimingChart;
+use crate::chart::{ProgressChart, TimingChart};
 use crate::music::{self, Names};
 use crate::practice::{State, Target, PERFECT_MS};
 use crate::reading::Question;
@@ -102,6 +102,7 @@ pub enum Lane<'a> {
     Question(Question),
     Metronome(BeatDisplay),
     Analysis(TimingChart<'a>),
+    Progress(ProgressChart),
     Hint(&'a str),
 }
 
@@ -164,6 +165,12 @@ impl StageView<'_> {
             Lane::Question(question) => sheet::draw_question(&clipped, lane, *question),
             Lane::Metronome(display) => draw_beats(&clipped, lane, display),
             Lane::Analysis(chart) => {
+                let pointer = response.hover_pos().filter(|p| lane.contains(*p));
+                if let Some(text) = chart.draw(&clipped, lane, pointer) {
+                    response.clone().on_hover_text_at_pointer(text);
+                }
+            }
+            Lane::Progress(chart) => {
                 let pointer = response.hover_pos().filter(|p| lane.contains(*p));
                 if let Some(text) = chart.draw(&clipped, lane, pointer) {
                     response.clone().on_hover_text_at_pointer(text);
