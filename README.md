@@ -1,6 +1,6 @@
 # MIDItieren
 
-![Version](https://img.shields.io/badge/version-0.5.0-blue?style=flat)
+![Version](https://img.shields.io/badge/version-0.5.1-blue?style=flat)
 
 Eine App um Klavierspielen mit einem MIDI-Keyboard zu üben.
 
@@ -19,6 +19,12 @@ Eine App um Klavierspielen mit einem MIDI-Keyboard zu üben.
 - **Zehn Klänge** und umschaltbare Notennamen (deutsch oder englisch).
 
 Der Audio-Eingang (Tonerkennung per Mikrofon oder Line-In) ist noch nicht enthalten.
+
+## Herunterladen (Windows)
+
+Die fertige `MIDItieren.exe` liegt unter [Releases](https://github.com/TGBox/MIDItieren/releases/latest). Herunterladen und starten, eine Installation ist nicht nötig.
+
+Die Datei ist nicht signiert. Meldet sich Windows SmartScreen, auf *Weitere Informationen* und dann *Trotzdem ausführen* klicken.
 
 ## Voraussetzungen
 
