@@ -1,6 +1,6 @@
 # MIDItieren
 
-![Version](https://img.shields.io/badge/version-0.9.1-blue?style=flat)
+![Version](https://img.shields.io/badge/version-0.10.0-blue?style=flat)
 
 Eine App um Klavierspielen mit einem MIDI-Keyboard zu üben.
 
@@ -47,7 +47,8 @@ USB-Kabel von der Buchse USB Typ B am Piano zum PC, Piano einschalten. Die App v
 
 ### Ohne Keyboard ausprobieren
 
-Die Tasten `A S D F G H J K` spielen C4 bis C5, die Reihe darüber die schwarzen Tasten.
+Die Tasten `A S D F G H J K L Ö Ä` spielen C4 bis F5, die Reihe darüber die schwarzen Tasten.
+Enthält eine Übung andere Töne und ist kein MIDI-Keyboard verbunden, weist die App darauf hin.
 Die Leertaste startet und stoppt.
 
 ## Entwicklung

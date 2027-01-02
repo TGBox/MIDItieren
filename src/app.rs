@@ -42,7 +42,7 @@ const MASTERED_PERCENT: u32 = 90;
 
 /// Two rows of the PC keyboard laid out like piano keys, starting at C4.
 /// Physical positions are used, so this also works on QWERTZ keyboards.
-const PC_KEYS: [Key; 16] = [
+const PC_KEYS: [Key; 18] = [
     Key::A,
     Key::W,
     Key::S,
@@ -59,7 +59,12 @@ const PC_KEYS: [Key; 16] = [
     Key::O,
     Key::L,
     Key::P,
+    // Ö and Ä on German keyboards.
+    Key::Semicolon,
+    Key::Quote,
 ];
+const PC_LOWEST: u8 = 60;
+const PC_HIGHEST: u8 = PC_LOWEST + PC_KEYS.len() as u8 - 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
@@ -1380,6 +1385,22 @@ impl MiditierenApp {
         }
     }
 
+    /// True if only the PC keyboard is available and it lacks keys for the exercise.
+    fn exceeds_pc_keys(&self) -> bool {
+        let is_missing = |pitch: u8| !(PC_LOWEST..=PC_HIGHEST).contains(&pitch);
+        if self.keyboard.connected().is_some() {
+            return false;
+        }
+        if self.page == Page::Reading {
+            let pitch = self.trainer.question().note.pitch();
+            return pitch.is_some_and(is_missing);
+        }
+        let targets = &self.practice.targets;
+        self.song().is_some()
+            && self.mode != Mode::Listen
+            && targets.iter().any(|t| is_missing(t.note.pitch))
+    }
+
     fn collect_pc_keys(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
         let (events, focused) = ctx.input(|i| (i.events.clone(), i.focused));
@@ -1408,7 +1429,10 @@ impl MiditierenApp {
             } else if key == Key::Space {
                 self.toggle();
             } else if !modifiers.any() {
-                let Some(pitch) = (60..).zip(PC_KEYS).find(|(_, k)| *k == key).map(|(p, _)| p)
+                let Some(pitch) = (PC_LOWEST..)
+                    .zip(PC_KEYS)
+                    .find(|(_, k)| *k == key)
+                    .map(|(p, _)| p)
                 else {
                     continue;
                 };
