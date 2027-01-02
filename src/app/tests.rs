@@ -193,6 +193,22 @@ fn recording_can_be_exported_and_practised() {
     assert_eq!(app.song().unwrap().notes.len(), 4);
 }
 
+#[cfg(windows)]
+#[test]
+fn sheet_music_is_saved_as_pdf() {
+    let mut app = app();
+    let path = std::env::temp_dir().join(format!("miditieren-{}.pdf", std::process::id()));
+    app.export_sheet(path.clone());
+    while app.export.is_some() {
+        app.poll_export();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert!(bytes.starts_with(b"%PDF-"));
+    assert!(matches!(&app.notice, Some((text, false)) if text.starts_with("Das Notenblatt")));
+}
+
 #[test]
 fn own_pieces_can_be_removed() {
     let mut app = app();

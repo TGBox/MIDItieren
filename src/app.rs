@@ -6,6 +6,7 @@ mod tests;
 mod view;
 
 use crate::analysis::{Outcome, Tolerance};
+use crate::engrave::{self, PrintOptions};
 use crate::lessons::Category;
 use crate::library::{self, LibraryFile, ScanResult};
 use crate::midi_input::{InputEvent, KeyEvent, MidiKeyboard};
@@ -138,6 +139,8 @@ struct Saved {
     /// Show sheet music instead of falling notes.
     sheet_view: bool,
     sheet_names: bool,
+    /// What exported sheet music shows besides the notes.
+    print: PrintOptions,
     key_labels: KeyLabels,
     scale: ScaleSetup,
     clef: ClefChoice,
@@ -169,6 +172,7 @@ impl Default for Saved {
             tolerance: Tolerance::default(),
             sheet_view: false,
             sheet_names: true,
+            print: PrintOptions::default(),
             key_labels: KeyLabels::default(),
             scale: ScaleSetup::default(),
             clef: ClefChoice::default(),
@@ -305,7 +309,7 @@ pub struct MiditierenApp {
     takes: Vec<Take>,
     take_count: u32,
     player: Option<Player>,
-    /// Receives the result of a running file export and the affected take name.
+    /// Receives the result of a running file export: the name of the take or sheet music.
     export: Option<Receiver<Result<String, String>>>,
     /// Held keys and whether they were correct.
     held: BTreeMap<u8, bool>,
@@ -919,21 +923,43 @@ impl MiditierenApp {
         };
         let take = take.clone();
         let (bpm, instrument) = (self.saved.metronome.bpm, self.saved.instrument);
-        let (sender, receiver) = channel();
-        // Rendering a long recording takes a while, so the window must not wait for it.
-        std::thread::spawn(move || {
-            let bytes = if as_wav {
+        self.export_file(take.name.clone(), path, move || {
+            if as_wav {
                 take.to_wav(instrument)
             } else {
                 take.to_midi(bpm, instrument)
-            };
-            let result = bytes
+            }
+        });
+    }
+
+    /// Writes the whole current song as sheet music.
+    fn export_sheet(&mut self, path: PathBuf) {
+        let Some(song) = self.song().cloned() else {
+            return;
+        };
+        let (names, options) = (self.names(), self.saved.print);
+        let label = format!("Das Notenblatt \"{}\"", names.text(&song.title));
+        self.export_file(label, path, move || {
+            engrave::sheet_pdf(&song, names, options)
+        });
+    }
+
+    /// Creates and writes a file while the window stays responsive.
+    fn export_file(
+        &mut self,
+        name: String,
+        path: PathBuf,
+        create: impl FnOnce() -> Result<Vec<u8>> + Send + 'static,
+    ) {
+        let (sender, receiver) = channel();
+        std::thread::spawn(move || {
+            let result = create()
                 .and_then(|bytes| {
                     let shown = path.display();
                     std::fs::write(&path, bytes)
                         .with_context(|| format!("{shown} lässt sich nicht schreiben"))
                 })
-                .map(|()| take.name)
+                .map(|()| name)
                 .map_err(|error| format!("{error:#}"));
             // The receiver is gone if the app was closed meanwhile.
             let _ = sender.send(result);

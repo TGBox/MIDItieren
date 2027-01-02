@@ -1,6 +1,6 @@
 [package]
 name = "MIDItieren"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2021"
 description = "Eine App um Klavierspielen mit einem MIDI-Keyboard zu üben."
 authors = ["Daniel Rösch <daniel.roesch91@gmail.com>"]
@@ -12,8 +12,11 @@ eframe = { version = "0.31", features = ["persistence"] }
 egui = "0.31"
 midir = "0.11.2"
 midly = "0.5.3"
+miniz_oxide = "0.8"
+pdf-writer = "0.16"
 rfd = "0.18.0"
 serde = { version = "1.0.230", features = ["derive"] }
+ttf-parser = "0.25"
 
 [[bin]]
 name = "MIDItieren"

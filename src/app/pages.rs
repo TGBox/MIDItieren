@@ -36,6 +36,11 @@ fn choice<T: Copy + PartialEq>(
     *value != before
 }
 
+/// Replaces characters that Windows does not allow in file names.
+fn file_name(title: &str) -> String {
+    title.replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "-")
+}
+
 /// Longer songs get a drop-down list instead of one button per section.
 const MAX_SECTION_TABS: usize = 9;
 
@@ -536,9 +541,39 @@ impl MiditierenApp {
             if sheet {
                 ui.checkbox(&mut self.saved.sheet_names, "Notennamen");
             }
+            self.print_menu(ui);
         });
         if self.mode != Mode::Wait {
             ui.horizontal_wrapped(|ui| self.tempo_controls(ui, song));
+        }
+    }
+
+    /// Options and button for sheet music on paper.
+    fn print_menu(&mut self, ui: &mut Ui) {
+        ui.menu_button("Als PDF", |ui| {
+            ui.label(muted("Das ganze Stück als Notenblatt zum Drucken."));
+            ui.checkbox(&mut self.saved.print.names, "Notennamen unter den Noten");
+            ui.checkbox(&mut self.saved.print.fingers, "Fingersatz über den Noten");
+            let save = Button::new("PDF speichern …");
+            if ui.add_enabled(self.export.is_none(), save).clicked() {
+                ui.close_menu();
+                self.save_sheet();
+            }
+        });
+    }
+
+    fn save_sheet(&mut self) {
+        let Some(song) = self.song() else {
+            return;
+        };
+        let name = file_name(&self.names().text(&song.title));
+        self.stop();
+        let path = rfd::FileDialog::new()
+            .add_filter("PDF-Datei", &["pdf"])
+            .set_file_name(format!("{name}.pdf"))
+            .save_file();
+        if let Some(path) = path {
+            self.export_sheet(path);
         }
     }
 
