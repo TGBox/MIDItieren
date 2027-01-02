@@ -504,6 +504,53 @@ fn space_and_pc_keys_drive_the_exercise() {
 }
 
 #[test]
+fn first_lessons_work_on_the_pc_keyboard() {
+    let mut app = app();
+    for index in 0..3 {
+        app.select(index);
+        for section in 0..app.song().unwrap().sections.len() {
+            app.choose_section(Some(section));
+            let title = app.song().unwrap().title.clone();
+            assert!(!app.exceeds_pc_keys(), "{title}, {section}");
+            for (percent, delay) in [(70, 0.2), (115, 0.2), (115, -0.1)] {
+                app.saved.tempo_percent = percent;
+                app.mode = Mode::Tempo;
+                app.start();
+                let started = app.run.as_ref().unwrap().started;
+                let notes = app.practice.targets.iter().map(|t| t.note.clone());
+                for note in notes.collect::<Vec<_>>() {
+                    let time = app.practice.time_of(note.start) + delay;
+                    let at = started + Duration::from_secs_f64(time);
+                    app.tick(at);
+                    app.press(note.pitch, at);
+                    app.release(note.pitch, at);
+                }
+                app.tick(started + Duration::from_secs(300));
+                let summary = app.summary.as_ref().unwrap();
+                assert_eq!(summary.percent(), 100, "{title}, {section}, {delay}");
+            }
+        }
+    }
+}
+
+#[test]
+fn missing_pc_keys_are_announced() {
+    let mut app = app();
+    let index = index_of(&app, "7. Beide Hände zusammen");
+    app.select(index);
+    assert!(app.exceeds_pc_keys());
+    app.hands = HandFilter::Only(Hand::Right);
+    app.reset();
+    assert!(!app.exceeds_pc_keys(), "the right hand fits");
+    app.hands = HandFilter::Both;
+    app.mode = Mode::Listen;
+    app.reset();
+    assert!(!app.exceeds_pc_keys(), "nothing has to be played");
+    app.open_page(Page::Metronome);
+    assert!(!app.exceeds_pc_keys());
+}
+
+#[test]
 fn every_page_and_sheet_can_be_drawn() {
     let mut harness = harness(app());
     for page in Page::ALL {
@@ -533,6 +580,13 @@ fn screenshots() {
     };
     let mut h = harness(app());
     save("lessons", &mut h);
+    let app = h.state_mut();
+    let index = index_of(app, "7. Beide Hände zusammen");
+    app.select(index);
+    app.mode = Mode::Tempo;
+    app.reset();
+    save("pc_keys_warning", &mut h);
+    h.state_mut().mode = Mode::Wait;
 
     for (name, title, section) in [
         ("sheet_minuet", "Menuett in {G major} (Petzold)", 0),

@@ -172,8 +172,8 @@ impl MiditierenApp {
         ));
         section_title(ui, "Ohne Keyboard ausprobieren");
         ui.label(muted(
-            "Die Tasten A S D F G H J K spielen C4 bis C5, die Reihe darüber die schwarzen \
-             Tasten. Die Klaviatur lässt sich auch anklicken. Die Leertaste startet und stoppt.",
+            "Die Tasten A S D F G H J K L Ö Ä spielen C4 bis F5, die Reihe darüber die \
+             schwarzen Tasten. Die Klaviatur lässt sich auch anklicken. Die Leertaste startet und stoppt.",
         ));
     }
 

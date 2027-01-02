@@ -589,6 +589,22 @@ impl MiditierenApp {
         if self.mode != Mode::Wait {
             ui.horizontal_wrapped(|ui| self.tempo_controls(ui, song));
         }
+        self.pc_keys_warning(ui, "Dieser Abschnitt enthält Töne");
+    }
+
+    /// Explains why an exercise cannot be played completely without a MIDI keyboard.
+    fn pc_keys_warning(&self, ui: &mut Ui, subject: &str) {
+        if !self.exceeds_pc_keys() {
+            return;
+        }
+        let names = self.names();
+        let text = format!(
+            "Kein MIDI-Keyboard gefunden. {subject} außerhalb der Computertastatur, die nur von \
+             {} bis {} reicht. Fehlende Töne kannst du unten auf der Klaviatur anklicken.",
+            names.note(super::PC_LOWEST),
+            names.note(super::PC_HIGHEST)
+        );
+        ui.label(RichText::new(text).color(theme::RIGHT_HAND));
     }
 
     /// Options and button for sheet music on paper.
@@ -742,6 +758,7 @@ impl MiditierenApp {
                 self.restart_trainer();
             }
         });
+        self.pc_keys_warning(ui, "Diese Note liegt");
     }
 
     fn restart_trainer(&mut self) {
