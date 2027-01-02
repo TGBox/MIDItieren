@@ -9,8 +9,12 @@ use crate::timeline::{Bar, Timeline};
 
 /// Notes this close to the beat count as exactly in time.
 pub const PERFECT_MS: f64 = 50.0;
-/// Notes further away than this never match a target.
+/// Notes further away than this are off the beat, even if the pitch is right.
 const MAX_WINDOW_S: f64 = 0.25;
+/// A right note counts at most this many quarter notes late, or as long as it lasts.
+const MAX_LATE_BEATS: f64 = 1.0;
+/// A right note counts at most this many quarter notes early, if nothing else is due.
+const MAX_EARLY_BEATS: f64 = 0.5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -55,6 +59,9 @@ impl Verdict {
     pub fn text(&self, names: Names) -> String {
         match self {
             Self::Correct => "Richtig".to_owned(),
+            Self::Timed(ms) if ms.abs() > MAX_WINDOW_S * 1000.0 => {
+                format!("Richtiger Ton, aber {}", timing_text(*ms))
+            }
             Self::Timed(ms) => timing_text(*ms),
             Self::Wrong {
                 played,
@@ -94,6 +101,8 @@ pub fn timing_text(ms: f64) -> String {
 pub struct Summary {
     pub total: usize,
     pub hits: usize,
+    /// Hits with the right pitch that were clearly too early or too late.
+    pub off_beat: usize,
     pub wrong: usize,
     pub missed: usize,
     /// Average offset from the beat; negative means early. None without timing.
@@ -105,13 +114,13 @@ pub struct Summary {
 }
 
 impl Summary {
-    /// Share of correct notes, with wrong extra notes counting against the player.
+    /// Share of correct notes in time, with wrong extra notes counting against the player.
     pub fn percent(&self) -> u32 {
         let all = self.total + self.wrong;
         if all == 0 {
             return 0;
         }
-        (self.hits as f64 / all as f64 * 100.0).round() as u32
+        ((self.hits - self.off_beat) as f64 / all as f64 * 100.0).round() as u32
     }
 
     /// One concrete recommendation for the next attempt.
@@ -245,6 +254,13 @@ impl Practice {
         (self.seconds_per_beat(beat) * 0.45).min(MAX_WINDOW_S)
     }
 
+    /// Time until which a note can still be played late: while it sounds.
+    fn late_limit(&self, note: &Note) -> f64 {
+        let length = note.duration.min(MAX_LATE_BEATS);
+        let end = self.time_of((note.start + length).min(self.end_beat));
+        end.max(self.time_of(note.start) + self.window(note.start))
+    }
+
     fn next_start(&self) -> Option<f64> {
         self.targets
             .iter()
@@ -296,25 +312,36 @@ impl Practice {
             .iter()
             .map(|t| time - self.time_of(t.note.start))
             .collect();
-        let nearest = |matches: &dyn Fn(&Target) -> bool| {
+        let nearest = |matches: &dyn Fn(&Target, f64) -> bool| {
+            // Players tend to react late, so with repeated notes a delay is more likely
+            // than an equally early next note.
+            let distance = |offset: f64| if offset < 0.0 { -2.0 * offset } else { offset };
             self.targets
                 .iter()
                 .zip(&offsets)
                 .enumerate()
-                .filter(|(_, (t, offset))| {
-                    t.state == State::Pending
-                        && offset.abs() <= self.window(t.note.start)
-                        && matches(t)
-                })
-                .min_by(|(_, (_, a)), (_, (_, b))| a.abs().total_cmp(&b.abs()))
+                .filter(|(_, (t, offset))| t.state == State::Pending && matches(t, **offset))
+                .min_by(|(_, (_, a)), (_, (_, b))| distance(**a).total_cmp(&distance(**b)))
                 .map(|(index, _)| index)
         };
-        if let Some(index) = nearest(&|t| t.note.pitch == pitch) {
+        let due = |t: &Target, offset: f64| {
+            offset >= -self.window(t.note.start) && time <= self.late_limit(&t.note)
+        };
+        let early = |t: &Target, offset: f64| {
+            offset < 0.0 && -offset <= MAX_EARLY_BEATS * self.seconds_per_beat(t.note.start)
+        };
+        let expected = nearest(&due);
+        let hit = nearest(&|t, offset| t.note.pitch == pitch && due(t, offset)).or_else(|| {
+            // Far too early is only plausible while no other note is waiting.
+            let hit = nearest(&|t, offset| t.note.pitch == pitch && early(t, offset));
+            hit.filter(|_| expected.is_none())
+        });
+        if let Some(index) = hit {
             let ms = offsets[index] * 1000.0;
             self.targets[index].state = State::Hit(Some(ms));
             return Some(Verdict::Timed(ms));
         }
-        let expected = nearest(&|_| true).map(|index| self.targets[index].note.pitch);
+        let expected = expected.map(|index| self.targets[index].note.pitch);
         Some(self.register_wrong(pitch, expected))
     }
 
@@ -337,7 +364,7 @@ impl Practice {
                 continue;
             }
             let due = self.time_of(target.note.start);
-            if time > due + self.window(target.note.start) {
+            if time > self.late_limit(&target.note) {
                 let pitch = target.note.pitch;
                 missed.push((pitch, due));
                 self.mistakes.push(pitch);
@@ -370,6 +397,7 @@ impl Practice {
             (!values.is_empty()).then(|| values.iter().sum::<f64>() / values.len() as f64)
         };
         let mean_ms = mean(&offsets);
+        let off_beat = |t: &&Target| matches!(t.state, State::Hit(Some(ms)) if ms.abs() > self.window(t.note.start) * 1000.0);
         let spread_ms = mean_ms.and_then(|m| {
             let deviations: Vec<f64> = offsets.iter().map(|o| (o - m).abs()).collect();
             mean(&deviations)
@@ -386,6 +414,7 @@ impl Practice {
         Summary {
             total: self.targets.len(),
             hits: count(|s| matches!(s, State::Hit(_))),
+            off_beat: self.targets.iter().filter(off_beat).count(),
             wrong: self.wrong,
             missed: count(|s| *s == State::Missed),
             mean_ms,
@@ -451,7 +480,7 @@ mod tests {
                 ..
             })
         ));
-        p.advance(6.3);
+        p.advance(7.1);
         assert_eq!(p.targets[2].state, State::Missed);
         assert_eq!(p.targets[3].state, State::Pending);
         p.advance(9.0);
@@ -459,6 +488,50 @@ mod tests {
         let s = p.summary();
         assert_eq!((s.hits, s.missed, s.wrong), (2, 2, 1));
         assert!((s.mean_ms.unwrap() + 40.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn late_notes_count_while_they_sound() {
+        let mut p = practice(Mode::Tempo, "C4:0.5 D4:0.5 E4:2 F4");
+        p.note_on(60, 4.2);
+        p.note_on(62, 4.7);
+        assert!(p.advance(5.6).is_empty(), "E4 still sounds");
+        let verdict = p.note_on(64, 5.6).unwrap();
+        assert!(matches!(verdict, Verdict::Timed(_)), "{verdict:?}");
+        assert_eq!(
+            verdict.text(Names::default()),
+            "Richtiger Ton, aber 600 ms zu spät"
+        );
+        p.note_on(65, 7.0);
+        let s = p.summary();
+        assert_eq!((s.hits, s.off_beat, s.wrong, s.missed), (4, 1, 0, 0));
+        assert_eq!(s.percent(), 75);
+    }
+
+    #[test]
+    fn very_early_notes_count_only_while_nothing_is_due() {
+        let mut p = practice(Mode::Tempo, "C4 D4");
+        assert!(matches!(
+            p.note_on(62, 4.6),
+            Some(Verdict::Wrong {
+                expected: Some(60),
+                ..
+            })
+        ));
+        p.note_on(60, 4.6);
+        assert!(matches!(p.note_on(62, 4.6), Some(Verdict::Timed(ms)) if ms < -300.0));
+        assert_eq!(p.summary().off_beat, 1 + 1);
+    }
+
+    #[test]
+    fn steady_delay_keeps_repeated_notes_in_order() {
+        let mut p = practice(Mode::Tempo, "C4:0.5 C4:0.5 C4:0.5 D4");
+        for time in [4.3, 4.8, 5.3] {
+            p.note_on(60, time);
+            p.advance(time);
+        }
+        let s = p.summary();
+        assert_eq!((s.hits, s.wrong, s.missed), (3, 0, 0));
     }
 
     #[test]

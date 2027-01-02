@@ -335,6 +335,12 @@ impl MiditierenApp {
             "{} von {} Tönen richtig",
             summary.hits, summary.total
         ));
+        if summary.off_beat > 0 {
+            ui.label(format!(
+                "Davon deutlich neben dem Takt: {}",
+                summary.off_beat
+            ));
+        }
         if summary.wrong > 0 {
             ui.label(format!("Falsch gedrückte Tasten: {}", summary.wrong));
         }
