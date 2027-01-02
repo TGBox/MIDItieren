@@ -299,6 +299,8 @@ pub struct MiditierenApp {
     scale_song: Arc<Song>,
     /// Section of the current song, None for the whole song.
     section: Option<usize>,
+    /// Start of the section the user chose, if the selected voices pause there.
+    paused_section: Option<f64>,
     hands: HandFilter,
     mode: Mode,
     sheet: bool,
@@ -376,6 +378,7 @@ impl MiditierenApp {
             search: String::new(),
             scale_song: Arc::new(saved.scale.song()),
             section: Some(0),
+            paused_section: None,
             hands: HandFilter::Both,
             mode: Mode::Wait,
             sheet: false,
@@ -516,6 +519,7 @@ impl MiditierenApp {
         self.update_variant();
         // Beginners start with the first section instead of the whole song.
         self.section = Some(0);
+        self.paused_section = None;
         self.hands = HandFilter::Both;
         self.sheet = self.saved.sheet_view || self.song().is_some_and(|s| s.prefers_sheet);
         self.reset();
@@ -1188,7 +1192,36 @@ impl MiditierenApp {
             return;
         };
         self.saved.voices.insert(path.clone(), choice);
-        self.open_path(&path);
+        let chosen = self.section.and_then(|i| self.song()?.sections.get(i));
+        let chosen = self.paused_section.or(chosen.map(|s| s.start));
+        let (hands, sheet) = (self.hands, self.sheet);
+        if !self.open_path(&path) {
+            return;
+        }
+        // Only the voices change, everything else stays as the user set it.
+        self.sheet = sheet;
+        self.section = None;
+        if let (Some(start), Some(song)) = (chosen, self.song()) {
+            // Sections without notes are left out, so the numbering may differ.
+            let same = |s: &song::Section| (s.start - start).abs() < 1e-6;
+            let found = song.sections.iter().position(same);
+            let before = song.sections.iter().rposition(|s| s.start < start);
+            self.paused_section = found.is_none().then_some(start);
+            self.section = Some(found.or(before).unwrap_or(0));
+        }
+        if let HandFilter::Only(hand) = hands {
+            if self.song().is_some_and(|s| s.has_hand(hand)) {
+                self.hands = hands;
+            }
+        }
+        self.reset();
+    }
+
+    /// Changes the practised part of the song, None selects all of it.
+    fn choose_section(&mut self, section: Option<usize>) {
+        self.section = section;
+        self.paused_section = None;
+        self.reset();
     }
 
     /// Removes a single file from the list. The file itself is kept.

@@ -359,8 +359,7 @@ impl MiditierenApp {
             }
             if let Some(next) = next {
                 if ui.button("Nächster Abschnitt").clicked() {
-                    self.section = Some(next);
-                    self.reset();
+                    self.choose_section(Some(next));
                 }
             } else if let Some(next) = self.next_entry() {
                 if ui.button("Nächstes Stück").clicked() {

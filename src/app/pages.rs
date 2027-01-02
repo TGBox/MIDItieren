@@ -563,8 +563,7 @@ impl MiditierenApp {
             });
         }
         if section != self.section {
-            self.section = section;
-            self.reset();
+            self.choose_section(section);
         }
         if let Some(part) = section.and_then(|i| song.sections.get(i)) {
             ui.label(names.text(&part.explanation));

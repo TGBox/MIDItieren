@@ -209,6 +209,72 @@ fn sheet_music_is_saved_as_pdf() {
     assert!(matches!(&app.notice, Some((text, false)) if text.starts_with("Das Notenblatt")));
 }
 
+/// A file with a melody of eight bars, a bass in the last four and a low second melody.
+fn three_voices() -> Vec<u8> {
+    use midly::{Format, Header, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind};
+    let mut smf = Smf::new(Header::new(Format::Parallel, Timing::Metrical(1.into())));
+    for (channel, pitch, bars) in [(0u8, 72u8, 0..8u32), (1, 40, 4..8), (2, 50, 0..8)] {
+        let mut track = Vec::new();
+        for bar in bars.clone() {
+            let wait = if bar == bars.start { bar * 4 } else { 0 };
+            for (delta, vel) in [(wait, 90u8), (4, 0)] {
+                track.push(TrackEvent {
+                    delta: delta.into(),
+                    kind: TrackEventKind::Midi {
+                        channel: channel.into(),
+                        message: MidiMessage::NoteOn {
+                            key: pitch.into(),
+                            vel: vel.into(),
+                        },
+                    },
+                });
+            }
+        }
+        smf.tracks.push(track);
+    }
+    let mut bytes = Vec::new();
+    smf.write_std(&mut bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn changing_voices_keeps_the_settings() {
+    let mut app = app();
+    let collection = Collection::new("voices", &[]);
+    std::fs::create_dir_all(&collection.0).unwrap();
+    let path = collection.0.join("Trio.mid");
+    std::fs::write(&path, three_voices()).unwrap();
+    assert!(app.open_path(&path));
+    app.choose_voices(vec![0, 2]);
+    app.choose_section(Some(1));
+    app.hands = HandFilter::Only(Hand::Left);
+    app.mode = Mode::Tempo;
+    app.sheet = true;
+    app.transpose(2);
+    let settings = |app: &MiditierenApp| {
+        let transposed = app.song().unwrap().transposed;
+        (app.section, app.hands, app.mode, app.sheet, transposed)
+    };
+    let before = settings(&app);
+
+    app.choose_voices(vec![0, 1, 2]);
+    assert_eq!(settings(&app), before);
+    // The bass has a single section, which is the second one of the song.
+    app.choose_voices(vec![1]);
+    assert_eq!((app.section, app.practice.start_beat), (Some(0), 16.0));
+
+    app.choose_voices(vec![0, 2]);
+    app.choose_section(Some(0));
+    app.choose_voices(vec![1]);
+    assert_eq!(app.practice.start_beat, 16.0);
+    app.choose_voices(vec![0, 1]);
+    assert_eq!(app.practice.start_beat, 0.0, "the chosen bars come back");
+
+    app.choose_section(None);
+    app.choose_voices(vec![0]);
+    assert_eq!(app.section, None);
+}
+
 #[test]
 fn songs_are_transposed_and_respelled() {
     let mut app = app();

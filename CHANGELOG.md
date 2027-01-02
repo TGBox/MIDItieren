@@ -1,8 +1,13 @@
 # Changelog
 
+## SemVer v0.7.1
+
+- 2027-01-02 (5de103a): fix: keep section, hands and view when the played voices change
+
 ## SemVer v0.7.0
 
-- 2027-01-02 (3eee2fa): feat: transpose songs and choose sharps or flats
+- 2027-01-02 (44126ca): Merge pull request #8 from TGBox/claude/project-thread-9d7wmu
+- 2027-01-02 (9690a1c): feat: transpose songs and choose sharps or flats
 
 ## SemVer v0.6.0
 
