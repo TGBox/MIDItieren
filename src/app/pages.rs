@@ -2,7 +2,7 @@
 
 use super::view::{clock, muted, percent_color, section_title};
 use super::{HandFilter, MiditierenApp, Page, Piece};
-use crate::analysis::Tolerance;
+use crate::analysis::{Analysis, Tolerance};
 use crate::lessons::Category;
 use crate::library::SINGLE_FILES;
 use crate::music::{self, Accidentals, Names};
@@ -416,6 +416,7 @@ impl MiditierenApp {
             Page::Reading => self.reading_header(ui),
             Page::Metronome => self.metronome_header(ui),
             Page::Record => self.record_header(ui),
+            Page::History => self.history_header(ui),
         }
     }
 
@@ -427,7 +428,7 @@ impl MiditierenApp {
         let names = self.names();
         ui.horizontal(|ui| {
             ui.heading(names.text(&song.title));
-            ui.label(muted(format!("{}-Takt", song.meter.label())));
+            ui.label(muted(song.meter_text()));
         });
         ui.label(muted(names.text(&song.intro)));
         self.voice_choice(ui, &song);
@@ -563,8 +564,7 @@ impl MiditierenApp {
             });
         }
         if section != self.section {
-            self.section = section;
-            self.reset();
+            self.choose_section(section);
         }
         if let Some(part) = section.and_then(|i| song.sections.get(i)) {
             ui.label(names.text(&part.explanation));
@@ -673,10 +673,16 @@ impl MiditierenApp {
     }
 
     fn tempo_controls(&mut self, ui: &mut Ui, song: &Song) {
-        let bpm = song.bpm * f64::from(self.saved.tempo_percent) / 100.0;
+        let start = self.practice.start_beat;
+        let bpm = song.timeline.bpm_at(start) * f64::from(self.saved.tempo_percent) / 100.0;
+        let changes = if song.timeline.changes_tempo() {
+            " am Anfang"
+        } else {
+            ""
+        };
         let slider = Slider::new(&mut self.saved.tempo_percent, 30..=130)
             .suffix(" %")
-            .text(format!("Tempo ({bpm:.0} Viertel pro Minute)"));
+            .text(format!("Tempo ({bpm:.0} Viertel pro Minute{changes})"));
         if ui.add(slider).changed() {
             self.reset();
         }
@@ -689,7 +695,7 @@ impl MiditierenApp {
         }
         self.auto_record_option(ui);
         let plain = song.groove == Groove::Click || !self.saved.use_groove;
-        if plain && song.meter.pulse_len >= 1.0 {
+        if plain && song.timeline.first_meter().pulse_len >= 1.0 {
             let value = &mut self.saved.practice_subdivision;
             choice(ui, "practice_subdivision", value, Subdivision::ALL, |s| {
                 s.label().to_owned()
@@ -887,8 +893,8 @@ impl MiditierenApp {
         ui.heading("Spielen & Aufnehmen");
         ui.label(muted(
             "Spiel frei und nimm dich mit dem Knopf oben rechts auf. Läuft dabei das Metronom oder \
-             ein Stück im Modus \"Im Takt\", gibt es eine Taktanalyse. Ungespeicherte Aufnahmen \
-             gehen beim Schließen der App verloren.",
+             ein Stück im Modus \"Im Takt\", gibt es eine Taktanalyse. Sie bleibt unter \"Verlauf\" \
+             erhalten. Ungespeicherte Aufnahmen gehen beim Schließen der App verloren.",
         ));
         self.metronome_basics(ui);
         if self.takes.is_empty() {
@@ -913,26 +919,159 @@ impl MiditierenApp {
             fifths: analysis.spelling,
         };
         let title = format!("Taktanalyse: {}", take.name);
-        let context = names.text(&analysis.context);
+        let context = names.text(&format!("{}, {}", analysis.exercise, analysis.tempo));
         ui.separator();
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(title).strong());
             ui.label(muted(context));
         });
         ui.horizontal_wrapped(|ui| {
-            ui.label("Wertung");
-            for option in Tolerance::ALL {
-                ui.selectable_value(&mut self.saved.tolerance, option, option.label());
-            }
+            self.tolerance_choice(ui);
             if ui.button("Analyse schließen").clicked() {
                 self.analysed = None;
             }
         });
     }
 
+    fn tolerance_choice(&mut self, ui: &mut Ui) {
+        ui.label("Wertung");
+        for option in Tolerance::ALL {
+            ui.selectable_value(&mut self.saved.tolerance, option, option.label());
+        }
+    }
+
+    fn exercise_name(&self, analysis: &Analysis) -> String {
+        let names = Names {
+            notation: self.saved.notation,
+            fifths: analysis.spelling,
+        };
+        names.text(&analysis.exercise)
+    }
+
+    /// Choice of exercise and list of its sessions.
+    fn history_header(&mut self, ui: &mut Ui) {
+        ui.heading("Verlauf");
+        ui.label(muted(
+            "Hier bleiben deine Taktanalysen erhalten. Schalte beim Metronom oder im Modus \
+             \"Im Takt\" den Haken \"Mitschneiden\" ein, dann kommt jeder Durchgang dazu.",
+        ));
+        let Some(mut exercise) = self.shown_exercise() else {
+            return;
+        };
+        let options: Vec<(String, String)> = self
+            .history
+            .exercises()
+            .into_iter()
+            .map(|a| (a.exercise.clone(), self.exercise_name(a)))
+            .collect();
+        let selected = options.iter().find(|(key, _)| *key == exercise);
+        let selected = selected.map_or_else(String::new, |(_, name)| name.clone());
+        let before = exercise.clone();
+        ui.horizontal(|ui| {
+            ui.label("Übung");
+            egui::ComboBox::from_id_salt("exercise")
+                .selected_text(selected)
+                .width(420.0)
+                .height(420.0)
+                .truncate()
+                .show_ui(ui, |ui| {
+                    for (key, name) in options {
+                        ui.selectable_value(&mut exercise, key, name);
+                    }
+                });
+        });
+        if exercise != before {
+            self.history_session = None;
+        }
+        self.history_exercise = Some(exercise.clone());
+        ui.horizontal_wrapped(|ui| {
+            self.tolerance_choice(ui);
+            if self.history_session.is_some() && ui.button("Zurück zum Verlauf").clicked() {
+                self.history_session = None;
+            }
+        });
+        ui.separator();
+        ScrollArea::vertical()
+            .max_height(150.0)
+            .min_scrolled_height(150.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| self.session_list(ui, &exercise));
+    }
+
+    fn session_list(&mut self, ui: &mut Ui, exercise: &str) {
+        let tolerance = self.saved.tolerance.ms();
+        let mut opened = None;
+        let mut removed = None;
+        let mut sessions: Vec<_> = self.history.of(exercise).collect();
+        sessions.reverse();
+        egui::Grid::new("sessions")
+            .num_columns(5)
+            .spacing([18.0, 6.0])
+            .show(ui, |ui| {
+                for session in sessions {
+                    let percent = session.analysis.counts(tolerance).percent();
+                    let is_open = self.history_session == Some(session.at);
+                    ui.label(session.date());
+                    ui.label(muted(&session.analysis.tempo));
+                    let text = RichText::new(format!("{percent} % im Takt"));
+                    ui.label(text.color(percent_color(percent)));
+                    if ui.selectable_label(is_open, "Töne ansehen").clicked() {
+                        opened = Some(session.at);
+                    }
+                    if ui.button("Löschen").clicked() {
+                        removed = Some(session.at);
+                    }
+                    ui.end_row();
+                }
+            });
+        if opened.is_some() {
+            self.history_session = opened;
+        }
+        if let Some(at) = removed {
+            if let Err(error) = self.history.remove(at) {
+                self.warn(format!("{error:#}"));
+            }
+        }
+    }
+
+    /// Compares the latest session with the earlier ones.
+    pub(super) fn history_feedback(&self, ui: &mut Ui) {
+        let Some(exercise) = self.shown_exercise() else {
+            return;
+        };
+        let tolerance = self.saved.tolerance.ms();
+        let sessions = self.history.of(&exercise);
+        let percents: Vec<u32> = sessions
+            .map(|s| s.analysis.counts(tolerance).percent())
+            .collect();
+        let Some((latest, earlier)) = percents.split_last() else {
+            return;
+        };
+        section_title(ui, "Letzter Durchgang");
+        let text = RichText::new(format!("{latest} %"));
+        ui.label(text.size(40.0).color(percent_color(*latest)));
+        let (Some(first), Some(best)) = (earlier.first(), percents.iter().max()) else {
+            ui.label(muted(
+                "Ab dem zweiten Durchgang siehst du hier den Vergleich.",
+            ));
+            return;
+        };
+        for (label, value) in [
+            ("Erster Durchgang", format!("{first} %")),
+            ("Bester Durchgang", format!("{best} %")),
+            ("Durchgänge", percents.len().to_string()),
+        ] {
+            ui.horizontal(|ui| {
+                ui.label(muted(label));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(value);
+                });
+            });
+        }
+    }
+
     pub(super) fn analysis_feedback(&self, ui: &mut Ui) {
-        let analysis = self.analysed_take().and_then(|(_, t)| t.analysis.as_ref());
-        let Some(analysis) = analysis else {
+        let Some(analysis) = self.shown_analysis() else {
             return;
         };
         let tolerance = self.saved.tolerance.ms();

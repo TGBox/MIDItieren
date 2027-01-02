@@ -3,7 +3,8 @@
 use crate::music::{self, Names};
 use crate::pdf::{self, Canvas, Font, PAGE};
 use crate::reading::Clef;
-use crate::score::{Bar, Event, Score, QUARTER};
+use crate::rhythm::Meter;
+use crate::score::{Bar, Event, Grid, Score, QUARTER};
 use crate::song::{transposition_text, Song};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -21,6 +22,7 @@ const STEM_WIDTH: f32 = 0.13 * S;
 const HEAD: f32 = 0.62 * S;
 const STEM_LENGTH: f32 = 3.4 * S;
 const LABEL_SIZE: f32 = 1.5 * S;
+const METER_SIZE: f32 = 2.7 * S;
 /// Space before the first note of a bar.
 const BAR_START: f32 = 1.3 * S;
 
@@ -197,7 +199,7 @@ impl Engraver<'_> {
         let mut is_empty = true;
         let mut start = 0;
         while start < bars.len() {
-            let left = MARGIN + self.header_width(start == 0, song);
+            let left = MARGIN + self.header_width();
             let room = RIGHT - left;
             let mut end = start;
             let mut width = 0.0;
@@ -209,7 +211,7 @@ impl Engraver<'_> {
                 end += 1;
             }
             let is_last = end == bars.len();
-            let system = self.system(&bars[start..end], left, start == 0, is_last, song);
+            let system = self.system(&bars[start..end], left, start == 0, is_last);
             let (top, bottom) = system.y_range().unwrap_or_default();
             if y + bottom - top > BOTTOM && !is_empty {
                 pages.push(std::mem::take(&mut page));
@@ -240,22 +242,29 @@ impl Engraver<'_> {
         let room = RIGHT - MARGIN;
         let size = SIZE * (room / self.text.width(title, SIZE).max(1.0)).min(1.0);
         self.centered(page, title, size, PAGE.0 / 2.0, MARGIN + 16.0);
-        // Compound meters count dotted quarters.
-        let compound = self.score.grid.beats.iter().all(|b| b.1 == 36);
-        let bpm = if compound { song.bpm / 1.5 } else { song.bpm };
-        let dot = if compound { "." } else { "" };
         let baseline = MARGIN + 42.0;
-        let note = &self.symbols.quarter;
-        page.place(&note.shape, [1.0; 2], [MARGIN, baseline - note.height]);
-        let x = MARGIN + note.width + 2.0;
-        let text = format!("{dot} = {bpm:.0}");
-        self.text.text(page, &text, 10.0, x, baseline);
+        if let Some(bar) = self.score.bars.first() {
+            self.tempo(page, bar, self.score.bpm, MARGIN, baseline);
+        }
         if song.transposed != 0 {
             let text = format!("Transponiert: {}", transposition_text(song.transposed));
             let x = RIGHT - self.text.width(&text, 10.0);
             self.text.text(page, &text, 10.0, x, baseline);
         }
         baseline + 2.0 * S
+    }
+
+    /// Writes a tempo as note value and number.
+    fn tempo(&self, canvas: &mut Canvas, bar: &Bar, bpm: f64, x: f32, baseline: f32) {
+        // Compound meters count dotted quarters.
+        let compound = bar.grid.beats.iter().all(|b| b.1 == 36);
+        let bpm = if compound { bpm / 1.5 } else { bpm };
+        let dot = if compound { "." } else { "" };
+        let note = &self.symbols.quarter;
+        canvas.place(&note.shape, [1.0; 2], [x, baseline - note.height]);
+        let text = format!("{dot} = {bpm:.0}");
+        self.text
+            .text(canvas, &text, 10.0, x + note.width + 2.0, baseline);
     }
 
     /// Decides heads, accidentals, stems and beams of a bar.
@@ -268,7 +277,7 @@ impl Engraver<'_> {
                 let middle = clef.bottom_step() + 4;
                 let mut placed = [0, 1].map(|voice: usize| {
                     let forced = shared.then_some(voice == 0);
-                    self.place_voice(&voices[voice], middle, forced)
+                    self.place_voice(&voices[voice], &bar.grid, middle, forced)
                 });
                 if shared {
                     separate_heads(&mut placed);
@@ -311,13 +320,14 @@ impl Engraver<'_> {
     fn place_voice<'b>(
         &self,
         events: &'b [Event],
+        grid: &Grid,
         middle: i32,
         forced_up: Option<bool>,
     ) -> Vec<Placed<'b>> {
         let mut placed = Vec::with_capacity(events.len());
         while placed.len() < events.len() {
             let rest = &events[placed.len()..];
-            let group = self.beam_group(rest);
+            let group = beam_group(rest, grid);
             let steps = || {
                 rest[..group]
                     .iter()
@@ -337,24 +347,6 @@ impl Engraver<'_> {
             }
         }
         placed
-    }
-
-    /// Number of events at the start of the list that are joined by beams.
-    fn beam_group(&self, events: &[Event]) -> usize {
-        let beat_of = |e: &Event| {
-            let beats = &self.score.grid.beats;
-            beats.iter().rposition(|b| b.0 <= e.start)
-        };
-        let Some(first) = events.first() else {
-            return 1;
-        };
-        let mut at = first.start;
-        let joined = events.iter().take_while(|e| {
-            let connected = e.start == at;
-            at = e.start + e.len;
-            connected && !e.heads.is_empty() && e.flags() > 0 && beat_of(e) == beat_of(first)
-        });
-        joined.count().max(1)
     }
 
     /// Accidentals stay valid until the end of the bar, for all voices of a staff.
@@ -423,10 +415,11 @@ impl Engraver<'_> {
     fn gaps(&self, bar: &PlacedBar<'_>, stretch: f32) -> Vec<f32> {
         let columns: Vec<(&u32, &Extent)> = bar.columns.iter().collect();
         let first = columns.first().map_or(0.0, |c| c.1.left);
-        let mut gaps = vec![first.max(HEAD) + BAR_START - HEAD];
+        let meter = bar.bar.new_meter.map_or(0.0, |m| self.meter_width(m));
+        let mut gaps = vec![meter + first.max(HEAD) + BAR_START - HEAD];
         for (index, (tick, extent)) in columns.iter().enumerate() {
             let next = columns.get(index + 1);
-            let until = next.map_or(self.score.grid.bar, |n| *n.0);
+            let until = next.map_or(bar.bar.grid.bar, |n| *n.0);
             let length = until.saturating_sub(**tick) as f32;
             // The shortest sounding note sets the pace, so even rhythms look even.
             let sounding = bar.staves.iter().flatten().flatten().map(|p| p.event);
@@ -467,36 +460,34 @@ impl Engraver<'_> {
         low
     }
 
-    fn time_digits(song: &Song) -> (String, String) {
-        let label = song.meter.label();
+    fn meter_digits(meter: Meter) -> (String, String) {
+        let label = meter.label();
         let (top, bottom) = label.split_once('/').unwrap_or((&label, ""));
         (top.to_owned(), bottom.to_owned())
     }
 
-    /// Width of clef, key signature and, in the first line, the time signature.
-    fn header_width(&self, with_time: bool, song: &Song) -> f32 {
-        let kind = self.fifths.signum();
-        let signs =
-            self.fifths.unsigned_abs() as f32 * (self.symbols.accidental(kind).width + 0.1 * S);
-        let time = if with_time {
-            let (top, bottom) = Self::time_digits(song);
-            let width = |t: &str| self.text.width(t, 2.7 * S);
-            width(&top).max(width(&bottom)) + 0.9 * S
-        } else {
-            0.0
-        };
-        4.1 * S + signs + time
+    /// Width of clef and key signature.
+    fn header_width(&self) -> f32 {
+        let sign = self.symbols.accidental(self.fifths.signum()).width + 0.1 * S;
+        4.1 * S + self.fifths.unsigned_abs() as f32 * sign
+    }
+
+    /// Room for a time signature at the start of a bar.
+    fn meter_width(&self, meter: Meter) -> f32 {
+        let (top, bottom) = Self::meter_digits(meter);
+        let width = |t: &str| self.text.width(t, METER_SIZE);
+        width(&top).max(width(&bottom)) + 0.9 * S
+    }
+
+    fn draw_meter(&self, canvas: &mut Canvas, meter: Meter, bar_left: f32) {
+        let (top, bottom) = Self::meter_digits(meter);
+        let center = bar_left + 0.2 * S + self.meter_width(meter) / 2.0;
+        self.centered(canvas, &top, METER_SIZE, center, 1.95 * S);
+        self.centered(canvas, &bottom, METER_SIZE, center, 3.95 * S);
     }
 
     /// Draws one line of music with all its staves.
-    fn system(
-        &self,
-        bars: &[PlacedBar<'_>],
-        left: f32,
-        is_first: bool,
-        is_last: bool,
-        song: &Song,
-    ) -> Canvas {
+    fn system(&self, bars: &[PlacedBar<'_>], left: f32, is_first: bool, is_last: bool) -> Canvas {
         let stretch = self.fill_line(bars, RIGHT - left, is_last);
         let natural: f32 = bars.iter().map(|b| self.bar_width(b, stretch)).sum();
         // A single overfull bar is squeezed instead of leaving the page.
@@ -521,9 +512,7 @@ impl Engraver<'_> {
         let mut tops = Vec::new();
         let mut above = 0.0;
         for (index, clef) in self.score.clefs.iter().enumerate() {
-            let staff = self.staff(
-                bars, index, *clef, &positions, &bar_lines, left, is_first, song,
-            );
+            let staff = self.staff(bars, index, *clef, &positions, &bar_lines, left, is_first);
             let (top, bottom) = staff.y_range().unwrap_or((0.0, STAFF_HEIGHT));
             let y = if index == 0 {
                 0.0
@@ -565,7 +554,6 @@ impl Engraver<'_> {
         bar_lines: &[f32],
         left: f32,
         is_first: bool,
-        song: &Song,
     ) -> Canvas {
         let mut canvas = Canvas::default();
         let end = bar_lines.last().copied().unwrap_or(left);
@@ -574,7 +562,7 @@ impl Engraver<'_> {
             let y = line as f32 * S;
             canvas.rect(MARGIN, y - half, end, y + half);
         }
-        self.header(&mut canvas, clef, is_first, song);
+        self.header(&mut canvas, clef);
 
         let painter = Painter {
             symbols: &self.symbols,
@@ -589,12 +577,17 @@ impl Engraver<'_> {
             } else {
                 bar_lines[index - 1]
             };
+            let mut content_left = bar_left;
+            if let Some(meter) = bar.bar.new_meter {
+                self.draw_meter(&mut canvas, meter, bar_left);
+                content_left += self.meter_width(meter);
+            }
             for voice in &bar.staves[staff] {
                 for (at, placed) in voice.iter().enumerate() {
                     if placed.event.heads.is_empty() {
-                        let is_whole_bar = placed.event.len == self.score.grid.bar;
+                        let is_whole_bar = placed.event.len == bar.bar.grid.bar;
                         let x = if is_whole_bar {
-                            (bar_left + bar_lines[index]) / 2.0
+                            (content_left + bar_lines[index]) / 2.0
                         } else {
                             x_of(placed.event.start)
                         };
@@ -632,6 +625,19 @@ impl Engraver<'_> {
                 self.centered(&mut canvas, text, LABEL_SIZE, label.x, y);
             }
         }
+        if staff == 0 {
+            let top = canvas.y_range().map_or(0.0, |r| r.0).min(-S);
+            for (index, bar) in bars.iter().enumerate() {
+                if let Some(bpm) = bar.bar.new_bpm {
+                    let x = if index == 0 {
+                        left
+                    } else {
+                        bar_lines[index - 1]
+                    };
+                    self.tempo(&mut canvas, bar.bar, bpm, x, top - 0.8 * S);
+                }
+            }
+        }
         for label in names {
             for (index, text) in label.lines.iter().rev().enumerate() {
                 let y = bottom + 0.4 * S + (index + 1) as f32 * line;
@@ -641,7 +647,7 @@ impl Engraver<'_> {
         canvas
     }
 
-    fn header(&self, canvas: &mut Canvas, clef: Clef, with_time: bool, song: &Song) {
+    fn header(&self, canvas: &mut Canvas, clef: Clef) {
         let x = MARGIN + 0.5 * S;
         match clef {
             Clef::Treble => {
@@ -663,17 +669,6 @@ impl Engraver<'_> {
             let y = y_of(step + shift, clef.bottom_step());
             self.symbols.draw_accidental(canvas, kind, x, y);
             x += self.symbols.accidental(kind).width + 0.1 * S;
-        }
-        if with_time {
-            let size = 2.7 * S;
-            let (top, bottom) = Self::time_digits(song);
-            let width = self
-                .text
-                .width(&top, size)
-                .max(self.text.width(&bottom, size));
-            let center = x + 0.4 * S + width / 2.0;
-            self.centered(canvas, &top, size, center, 1.95 * S);
-            self.centered(canvas, &bottom, size, center, 3.95 * S);
         }
     }
 
@@ -751,6 +746,21 @@ impl Engraver<'_> {
             }
         }
     }
+}
+
+/// Number of events at the start of the list that are joined by beams.
+fn beam_group(events: &[Event], grid: &Grid) -> usize {
+    let beat_of = |e: &Event| grid.beats.iter().rposition(|b| b.0 <= e.start);
+    let Some(first) = events.first() else {
+        return 1;
+    };
+    let mut at = first.start;
+    let joined = events.iter().take_while(|e| {
+        let connected = e.start == at;
+        at = e.start + e.len;
+        connected && !e.heads.is_empty() && e.flags() > 0 && beat_of(e) == beat_of(first)
+    });
+    joined.count().max(1)
 }
 
 /// Height of a step; the top staff line is at zero.
@@ -1105,7 +1115,7 @@ mod tests {
     #[test]
     fn every_song_fits_on_its_pages() {
         let songs = lessons::built_in().unwrap().into_iter().map(|s| s.1);
-        for song in songs.chain([dense_song()]) {
+        for song in songs.chain([dense_song(), changing_song()]) {
             let pages = with_engraver(&song, |e| e.pages(&song, &song.title).unwrap());
             for page in &pages {
                 let (left, right) = page.x_range().unwrap();
@@ -1164,6 +1174,29 @@ mod tests {
         song
     }
 
+    fn changing_song() -> Song {
+        let bar = "C5 D5:0.5 C5:0.5 B4:0.5 A4:0.5";
+        let right = format!("{bar} {bar} G4:4 {bar} F#4:1.5 D5:1.5 C5:2 {bar} {bar} G4:3");
+        let mut song = lessons::built_in().unwrap().remove(0).1;
+        song.title = "Takt- und Tempowechsel".to_owned();
+        (song.notes, _) = crate::song::parse_voice(&right, Hand::Right).unwrap();
+        let (left, _) =
+            crate::song::parse_voice("C3:6 G2:4 C3:3 D3:3 C3:2 C3:9", Hand::Left).unwrap();
+        song.notes.extend(left);
+        song.timeline = crate::timeline::Timeline::new(
+            vec![
+                (0.0, Meter::THREE_FOUR),
+                (6.0, Meter::FOUR_FOUR),
+                (10.0, Meter::THREE_FOUR),
+                (13.0, Meter::SIX_EIGHT),
+                (16.0, Meter::TWO_FOUR),
+                (18.0, Meter::THREE_FOUR),
+            ],
+            vec![(0.0, 120.0), (13.0, 80.0), (18.0, 120.0)],
+        );
+        song
+    }
+
     /// Writes all songs to `target/sheets` for a look at the pages.
     #[test]
     #[ignore = "writes files for manual checks"]
@@ -1186,6 +1219,9 @@ mod tests {
             let bytes = sheet_pdf(&song, names(&song), PrintOptions::default()).unwrap();
             std::fs::write(format!("target/sheets/{name}.pdf"), bytes).unwrap();
         }
+        let song = changing_song();
+        let bytes = sheet_pdf(&song, names(&song), PrintOptions::default()).unwrap();
+        std::fs::write("target/sheets/changes.pdf", bytes).unwrap();
         let song = dense_song();
         let bytes = sheet_pdf(&song, names(&song), PrintOptions::default()).unwrap();
         std::fs::write("target/sheets/dense.pdf", bytes).unwrap();

@@ -34,7 +34,7 @@ impl Tolerance {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Outcome {
     /// Right note with its offset from the beat in milliseconds; negative is early.
     Timed(f64),
@@ -44,12 +44,34 @@ pub enum Outcome {
 }
 
 /// A judged note of a recording.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(from = "(f64, u8, Outcome)", into = "(f64, u8, Outcome)")]
 pub struct Mark {
     /// Seconds from the first note of the recording.
     pub time: f64,
     pub pitch: u8,
     pub outcome: Outcome,
+}
+
+impl From<(f64, u8, Outcome)> for Mark {
+    fn from((time, pitch, outcome): (f64, u8, Outcome)) -> Self {
+        Self {
+            time,
+            pitch,
+            outcome,
+        }
+    }
+}
+
+/// Short form for files, rounded to what can be perceived.
+impl From<Mark> for (f64, u8, Outcome) {
+    fn from(mark: Mark) -> Self {
+        let outcome = match mark.outcome {
+            Outcome::Timed(ms) => Outcome::Timed((ms * 10.0).round() / 10.0),
+            other => other,
+        };
+        ((mark.time * 1000.0).round() / 1000.0, mark.pitch, outcome)
+    }
 }
 
 impl Mark {
@@ -92,10 +114,11 @@ impl Counts {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Analysis {
-    /// What was played, with tone names in braces.
-    pub context: String,
+    /// What was played, with tone names in braces. Equal exercises can be compared.
+    pub exercise: String,
+    pub tempo: String,
     /// Spelling center for note names.
     pub spelling: i32,
     /// Sorted by time.
@@ -218,7 +241,8 @@ mod tests {
             outcome: *outcome,
         });
         Analysis {
-            context: String::new(),
+            exercise: String::new(),
+            tempo: String::new(),
             spelling: 0,
             marks: marks.collect(),
         }

@@ -6,13 +6,14 @@ use crate::music::{self, Spelled};
 use crate::reading::Clef;
 use crate::rhythm::Meter;
 use crate::song::{Hand, Song, CHORD_EPSILON};
+use crate::timeline;
 use anyhow::{bail, Result};
 use std::collections::{BTreeMap, HashMap};
 
 pub const QUARTER: u32 = 24;
 const EIGHTH: u32 = QUARTER / 2;
 /// Longer pieces are almost certainly broken files.
-const MAX_BARS: u32 = 3000;
+const MAX_BARS: usize = 3000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Head {
@@ -59,6 +60,11 @@ pub type Voices = [Vec<Event>; 2];
 
 pub struct Bar {
     pub number: u32,
+    pub grid: Grid,
+    /// Set if a new meter begins here, always in the first bar.
+    pub new_meter: Option<Meter>,
+    /// Quarter notes per minute if the tempo is clearly different from here on.
+    pub new_bpm: Option<f64>,
     /// One entry per staff.
     pub staves: Vec<Voices>,
 }
@@ -66,10 +72,12 @@ pub struct Bar {
 pub struct Score {
     pub clefs: Vec<Clef>,
     pub bars: Vec<Bar>,
-    pub grid: Grid,
+    /// Tempo of the first bar in quarter notes per minute.
+    pub bpm: f64,
 }
 
-/// Bar length and beats of a meter in ticks.
+/// Length and beats of a bar in ticks.
+#[derive(Clone, Debug)]
 pub struct Grid {
     pub bar: u32,
     /// Start and length of each beat.
@@ -78,8 +86,7 @@ pub struct Grid {
 }
 
 impl Grid {
-    fn new(meter: Meter) -> Self {
-        let bar = ((meter.bar_len() * f64::from(QUARTER)).round() as u32).max(3);
+    fn new(meter: Meter, bar: u32) -> Self {
         let groups: Vec<u32> = meter.groups.into_iter().filter(|g| *g > 0).collect();
         // Eighth meters are counted in their accent groups, others in quarters.
         let in_groups = meter.pulse_len == 0.5 && groups.iter().all(|g| *g <= 3);
@@ -103,12 +110,10 @@ impl Grid {
         }
     }
 
-    /// Start and length of the beat at a tick counted from the start of the song.
+    /// Start and length of the beat at a tick of the bar.
     fn beat_at(&self, tick: u32) -> (u32, u32) {
-        let (bar, offset) = (tick / self.bar * self.bar, tick % self.bar);
-        let beat = self.beats.iter().rev().find(|b| b.0 <= offset);
-        let (start, len) = beat.copied().unwrap_or((0, self.bar));
-        (bar + start, len)
+        let beat = self.beats.iter().rev().find(|b| b.0 <= tick);
+        beat.copied().unwrap_or((0, self.bar))
     }
 
     fn is_beat(&self, offset: u32) -> bool {
@@ -160,6 +165,49 @@ impl Grid {
     }
 }
 
+/// All bars of a song with their start in ticks.
+struct Bars {
+    list: Vec<(u32, Grid, timeline::Bar)>,
+}
+
+impl Bars {
+    fn new(song: &Song) -> Result<Self> {
+        let ticks = |beat: f64| (beat * f64::from(QUARTER)).round() as u32;
+        let mut list = Vec::new();
+        // Notes that end late may reach into one more bar.
+        for bar in song.timeline.bars(0.0, song.end() + 1.0) {
+            if list.len() == MAX_BARS {
+                bail!("Das Stück ist für ein Notenblatt zu lang.");
+            }
+            let (start, end) = (ticks(bar.start), ticks(bar.end));
+            if end > start {
+                list.push((start, Grid::new(bar.meter, end - start), bar));
+            }
+        }
+        Ok(Self { list })
+    }
+
+    /// Index, start and grid of the bar at a tick.
+    fn at(&self, tick: u32) -> (usize, u32, &Grid) {
+        let after = self.list.partition_point(|b| b.0 <= tick);
+        let index = after.saturating_sub(1);
+        (index, self.list[index].0, &self.list[index].1)
+    }
+
+    /// Start and length of the beat at a tick counted from the start of the song.
+    fn beat_at(&self, tick: u32) -> (u32, u32) {
+        let (_, start, grid) = self.at(tick);
+        let (beat, len) = grid.beat_at(tick - start);
+        (start + beat, len)
+    }
+}
+
+/// Average tempo of a bar in quarter notes per minute.
+fn bar_bpm(song: &Song, bar: &timeline::Bar) -> f64 {
+    let seconds = song.timeline.seconds(bar.end) - song.timeline.seconds(bar.start);
+    (bar.end - bar.start) * 60.0 / seconds
+}
+
 /// A note with written start and end, counted from the start of the song.
 #[derive(Clone, Debug)]
 struct Written {
@@ -170,7 +218,8 @@ struct Written {
 
 impl Score {
     pub fn new(song: &Song) -> Result<Self> {
-        let grid = Grid::new(song.meter);
+        const CLEAR_CHANGE: f64 = 0.12;
+        const STEADY: f64 = 0.04;
         let hands: Vec<Hand> = [Hand::Right, Hand::Left]
             .into_iter()
             .filter(|h| song.has_hand(*h))
@@ -178,35 +227,55 @@ impl Score {
         if hands.is_empty() {
             bail!("Das Stück enthält keine Noten.");
         }
-        if song.end() * f64::from(QUARTER) > f64::from(MAX_BARS * grid.bar) {
-            bail!("Das Stück ist für ein Notenblatt zu lang.");
-        }
+        let grids = Bars::new(song)?;
         let mut clefs = Vec::new();
         let mut staves = Vec::new();
         for hand in hands {
-            let notes = write_notes(song, hand, &grid);
+            let notes = write_notes(song, hand, &grids);
             clefs.push(clef_for(hand, &notes));
-            staves.push(separate_voices(notes).map(|voice| write_voice(&voice, &grid)));
+            staves.push(separate_voices(notes).map(|voice| write_voice(&voice, &grids)));
         }
         let used = || staves.iter().flatten().flat_map(BTreeMap::keys);
         let first = used().min().copied().unwrap_or(0);
         let last = used().max().copied().unwrap_or(0);
-        let bars = (first..=last).map(|index| Bar {
-            number: index + 1,
-            staves: staves
+        let mut shown_meter = None;
+        let bpm = bar_bpm(song, &grids.list[first].2);
+        let mut shown_bpm = bpm;
+        let mut bars = Vec::new();
+        for index in first..=last {
+            let (_, grid, bar) = &grids.list[index];
+            let new_meter = Some(bar.meter).filter(|m| shown_meter != Some(*m));
+            shown_meter = Some(bar.meter);
+            // Small variations of a played tempo are not worth a mark.
+            let this_bpm = bar_bpm(song, bar);
+            let next_bpm = grids
+                .list
+                .get(index + 1)
+                .map_or(this_bpm, |b| bar_bpm(song, &b.2));
+            let differs = (this_bpm / shown_bpm - 1.0).abs() > CLEAR_CHANGE;
+            let is_steady = (next_bpm / this_bpm - 1.0).abs() < STEADY;
+            let new_bpm = (differs && is_steady).then_some(this_bpm);
+            shown_bpm = new_bpm.unwrap_or(shown_bpm);
+            let staves = staves
                 .iter_mut()
                 .map(|voices| {
                     let [upper, lower] = voices;
                     let mut bar = [upper, lower].map(|v| v.remove(&index).unwrap_or_default());
                     // Rests of the lower voice are left out unless it plays alone.
                     let counted = usize::from(bar[0].is_empty() && !bar[1].is_empty());
-                    fill_rests(&mut bar[counted], &grid);
+                    fill_rests(&mut bar[counted], grid);
                     bar
                 })
-                .collect(),
-        });
-        let bars = bars.collect();
-        Ok(Self { clefs, bars, grid })
+                .collect();
+            bars.push(Bar {
+                number: bar.index + 1,
+                grid: grid.clone(),
+                new_meter,
+                new_bpm,
+                staves,
+            });
+        }
+        Ok(Self { clefs, bars, bpm })
     }
 }
 
@@ -223,7 +292,7 @@ fn clef_for(hand: Hand, notes: &[Written]) -> Clef {
 }
 
 /// Moves the notes of one hand to the grid that fits each beat best.
-fn write_notes(song: &Song, hand: Hand, grid: &Grid) -> Vec<Written> {
+fn write_notes(song: &Song, hand: Hand, grid: &Bars) -> Vec<Written> {
     let ticks = |beats: f64| (beats * f64::from(QUARTER)).max(0.0);
     let notes = || song.notes.iter().filter(move |n| n.hand == hand);
     let mut onsets: BTreeMap<(u32, u32), Vec<f64>> = BTreeMap::new();
@@ -238,7 +307,7 @@ fn write_notes(song: &Song, hand: Hand, grid: &Grid) -> Vec<Written> {
         .into_iter()
         .map(|(beat, mut offsets)| {
             offsets.sort_by(f64::total_cmp);
-            let triplets = grid.allows_triplets && beat.1 == QUARTER;
+            let triplets = grid.at(beat.0).2.allows_triplets && beat.1 == QUARTER;
             (beat.0, best_step(&offsets, triplets))
         })
         .collect();
@@ -324,21 +393,24 @@ fn separate_voices(notes: Vec<Written>) -> [Vec<Written>; 2] {
 }
 
 /// Writes one voice as chords, split at bar lines and beats. Rests are not included.
-fn write_voice(notes: &[Written], grid: &Grid) -> BTreeMap<u32, Vec<Event>> {
-    let mut bars: BTreeMap<u32, Vec<Event>> = BTreeMap::new();
+fn write_voice(notes: &[Written], grids: &Bars) -> BTreeMap<usize, Vec<Event>> {
+    let mut bars: BTreeMap<usize, Vec<Event>> = BTreeMap::new();
     let chords: Vec<&[Written]> = notes.chunk_by(|a, b| a.start == b.start).collect();
     for (index, chord) in chords.iter().enumerate() {
         let start = chord[0].start;
         let next = chords.get(index + 1).map_or(u32::MAX, |c| c[0].start);
         let played = chord.iter().map(|n| n.end).max().unwrap_or(start);
-        let end = written_end(start, played.min(next), next, grid);
+        let end = written_end(start, played.min(next), next, grids);
         let heads: Vec<Head> = chord.iter().map(|n| n.head.clone()).collect();
 
         let mut from = start;
         while from < end {
-            let bar = from / grid.bar;
-            let until = end.min((bar + 1) * grid.bar);
-            let origin = bar * grid.bar;
+            let (bar, origin, grid) = grids.at(from);
+            let until = end.min(origin + grid.bar);
+            if until <= from {
+                // The last bar is always long enough, this only guards the loop.
+                break;
+            }
             for (at, len) in grid.split(from - origin, until - origin, false) {
                 bars.entry(bar).or_default().push(Event {
                     start: at,
@@ -355,8 +427,9 @@ fn write_voice(notes: &[Written], grid: &Grid) -> BTreeMap<u32, Vec<Event>> {
 }
 
 /// Closes the small gaps between played notes, which are no written rests.
-fn written_end(start: u32, end: u32, next: u32, grid: &Grid) -> u32 {
-    let limit = next.min(end.div_ceil(grid.bar) * grid.bar);
+fn written_end(start: u32, end: u32, next: u32, grids: &Bars) -> u32 {
+    let (_, origin, grid) = grids.at(end.saturating_sub(1));
+    let limit = next.min((origin + grid.bar).max(end));
     let gap = limit - end;
     let nearly_full = (end - start) * 5 >= (limit - start) * 4;
     if gap < 8 || (nearly_full && gap < QUARTER) {
@@ -394,10 +467,11 @@ mod tests {
     use super::*;
     use crate::lessons;
     use crate::song::{parse_voice, Note};
+    use crate::timeline::Timeline;
 
     fn song(meter: Meter, right: &str, left: &str) -> Song {
         let mut song = lessons::built_in().unwrap().remove(0).1;
-        song.meter = meter;
+        song.timeline = Timeline::steady(meter, 60.0);
         song.notes = parse_voice(right, Hand::Right).unwrap().0;
         song.notes.extend(parse_voice(left, Hand::Left).unwrap().0);
         song
@@ -495,10 +569,10 @@ mod tests {
                     for event in &voices[counted] {
                         assert_eq!(event.start, at, "{} bar {}", song.title, bar.number);
                         at += event.len;
-                        let whole_rest = event.heads.is_empty() && event.len == score.grid.bar;
+                        let whole_rest = event.heads.is_empty() && event.len == bar.grid.bar;
                         assert!(whole_rest || values.contains(&event.len), "{}", event.len);
                     }
-                    assert_eq!(at, score.grid.bar, "{} bar {}", song.title, bar.number);
+                    assert_eq!(at, bar.grid.bar, "{} bar {}", song.title, bar.number);
                 }
             }
             // No note gets lost.
@@ -511,6 +585,38 @@ mod tests {
                 .sum();
             assert_eq!(written, song.notes.len(), "{}", song.title);
         }
+    }
+
+    #[test]
+    fn meter_and_tempo_changes_are_written() {
+        let mut song = song(Meter::FOUR_FOUR, "C4:4 C4:6 C4:1.5 C4:1.5 C4:3 C4:2", "");
+        song.timeline = Timeline::new(
+            vec![
+                (0.0, Meter::FOUR_FOUR),
+                (4.0, Meter::THREE_FOUR),
+                (10.0, Meter::SIX_EIGHT),
+            ],
+            // Slowing down a little is not marked, the slow part is.
+            vec![(0.0, 100.0), (4.0, 95.0), (10.0, 60.0)],
+        );
+        let score = Score::new(&song).unwrap();
+        let written: Vec<String> = score
+            .bars
+            .iter()
+            .map(|b| lengths(&b.staves[0][0]))
+            .collect();
+        assert_eq!(
+            written,
+            ["96", "72~", "72", "36 36", "72", "36~ 12 -12 -12"]
+        );
+        let meters: Vec<bool> = score.bars.iter().map(|b| b.new_meter.is_some()).collect();
+        assert_eq!(meters, [true, true, false, true, false, false]);
+        let tempos: Vec<Option<f64>> = score
+            .bars
+            .iter()
+            .map(|b| b.new_bpm.map(f64::round))
+            .collect();
+        assert_eq!(tempos, [None, None, None, Some(60.0), None, None]);
     }
 
     #[test]

@@ -210,6 +210,102 @@ fn sheet_music_is_saved_as_pdf() {
 }
 
 #[test]
+fn analyses_are_kept_in_the_history() {
+    let mut app = app();
+    for _ in 0..2 {
+        play_recorded_section(&mut app);
+    }
+    assert_eq!(app.history.sessions.len(), 2);
+    let exercise = app.shown_exercise().unwrap();
+    assert!(
+        exercise.starts_with("1. Fünf Finger, fünf Töne, "),
+        "{exercise}"
+    );
+    assert_eq!(app.history.of(&exercise).count(), 2);
+
+    app.open_page(Page::History);
+    assert!(app.shown_analysis().is_none());
+    let latest = app.history.sessions[1].at;
+    app.history_session = Some(latest);
+    assert_eq!(app.shown_analysis().unwrap().marks.len(), 6);
+    app.history.remove(latest).unwrap();
+    assert!(app.shown_analysis().is_none());
+
+    // Another tempo is the same exercise, a single hand is not.
+    app.open_page(Page::Lessons);
+    app.saved.tempo_percent = 90;
+    assert_eq!(app.run_context().exercise, exercise);
+    app.hands = HandFilter::Only(Hand::Right);
+    assert_ne!(app.run_context().exercise, exercise);
+}
+
+/// A file with a melody of eight bars, a bass in the last four and a low second melody.
+fn three_voices() -> Vec<u8> {
+    use midly::{Format, Header, MidiMessage, Smf, Timing, TrackEvent, TrackEventKind};
+    let mut smf = Smf::new(Header::new(Format::Parallel, Timing::Metrical(1.into())));
+    for (channel, pitch, bars) in [(0u8, 72u8, 0..8u32), (1, 40, 4..8), (2, 50, 0..8)] {
+        let mut track = Vec::new();
+        for bar in bars.clone() {
+            let wait = if bar == bars.start { bar * 4 } else { 0 };
+            for (delta, vel) in [(wait, 90u8), (4, 0)] {
+                track.push(TrackEvent {
+                    delta: delta.into(),
+                    kind: TrackEventKind::Midi {
+                        channel: channel.into(),
+                        message: MidiMessage::NoteOn {
+                            key: pitch.into(),
+                            vel: vel.into(),
+                        },
+                    },
+                });
+            }
+        }
+        smf.tracks.push(track);
+    }
+    let mut bytes = Vec::new();
+    smf.write_std(&mut bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn changing_voices_keeps_the_settings() {
+    let mut app = app();
+    let collection = Collection::new("voices", &[]);
+    std::fs::create_dir_all(&collection.0).unwrap();
+    let path = collection.0.join("Trio.mid");
+    std::fs::write(&path, three_voices()).unwrap();
+    assert!(app.open_path(&path));
+    app.choose_voices(vec![0, 2]);
+    app.choose_section(Some(1));
+    app.hands = HandFilter::Only(Hand::Left);
+    app.mode = Mode::Tempo;
+    app.sheet = true;
+    app.transpose(2);
+    let settings = |app: &MiditierenApp| {
+        let transposed = app.song().unwrap().transposed;
+        (app.section, app.hands, app.mode, app.sheet, transposed)
+    };
+    let before = settings(&app);
+
+    app.choose_voices(vec![0, 1, 2]);
+    assert_eq!(settings(&app), before);
+    // The bass has a single section, which is the second one of the song.
+    app.choose_voices(vec![1]);
+    assert_eq!((app.section, app.practice.start_beat), (Some(0), 16.0));
+
+    app.choose_voices(vec![0, 2]);
+    app.choose_section(Some(0));
+    app.choose_voices(vec![1]);
+    assert_eq!(app.practice.start_beat, 16.0);
+    app.choose_voices(vec![0, 1]);
+    assert_eq!(app.practice.start_beat, 0.0, "the chosen bars come back");
+
+    app.choose_section(None);
+    app.choose_voices(vec![0]);
+    assert_eq!(app.section, None);
+}
+
+#[test]
 fn songs_are_transposed_and_respelled() {
     let mut app = app();
     let (elise, tannenbaum) = (
@@ -454,6 +550,53 @@ fn screenshots() {
         app.reset();
         save(name, &mut h);
     }
+
+    let app = h.state_mut();
+    let day = chrono::Duration::days(1);
+    for index in 0..14u32 {
+        let marks = (0..40).map(|note| crate::analysis::Mark {
+            time: f64::from(note) * 0.6,
+            pitch: 60 + (note % 5) as u8,
+            outcome: Outcome::Timed(
+                f64::from((note * 37 + index * 11) % 130) - f64::from(index) * 4.0,
+            ),
+        });
+        let analysis = Analysis {
+            exercise: "Menuett in {G major} (Petzold), Takte 1 bis 4".to_owned(),
+            tempo: format!("{} % Tempo", 60 + index * 2),
+            spelling: 1,
+            marks: marks.collect(),
+        };
+        let at = chrono::Local::now() - day * (20 - index as i32);
+        app.history.add(analysis, at).unwrap();
+    }
+    app.open_page(Page::History);
+    save("history", &mut h);
+    let app = h.state_mut();
+    app.history_session = app.history.sessions.last().map(|s| s.at);
+    save("history_notes", &mut h);
+
+    let app = h.state_mut();
+    let index = index_of(app, "Menuett in {G major} (Petzold)");
+    app.select(index);
+    let mut song = (**app.original_song().unwrap()).clone();
+    song.timeline = Timeline::new(
+        vec![
+            (0.0, Meter::THREE_FOUR),
+            (3.0, Meter::TWO_FOUR),
+            (5.0, Meter::FOUR_FOUR),
+        ],
+        vec![(0.0, 90.0), (3.0, 60.0)],
+    );
+    app.variant = Some(Arc::new(song));
+    app.section = None;
+    app.mode = Mode::Tempo;
+    app.sheet = true;
+    app.reset();
+    save("changes_sheet", &mut h);
+    h.state_mut().sheet = false;
+    save("changes_falling", &mut h);
+    h.state_mut().mode = Mode::Wait;
 
     let app = h.state_mut();
     app.select(index_of(app, "O Tannenbaum"));

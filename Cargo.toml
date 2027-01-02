@@ -1,12 +1,13 @@
 [package]
 name = "MIDItieren"
-version = "0.7.0"
+version = "0.9.0"
 edition = "2021"
 description = "Eine App um Klavierspielen mit einem MIDI-Keyboard zu üben."
 authors = ["Daniel Rösch <daniel.roesch91@gmail.com>"]
 
 [dependencies]
 anyhow = "1.0.106"
+chrono = { version = "0.4.38", default-features = false, features = ["clock"] }
 cpal = "0.18.2"
 eframe = { version = "0.31", features = ["persistence"] }
 egui = "0.31"
@@ -16,6 +17,7 @@ miniz_oxide = "0.8"
 pdf-writer = "0.16"
 rfd = "0.18.0"
 serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1"
 ttf-parser = "0.25"
 
 [[bin]]

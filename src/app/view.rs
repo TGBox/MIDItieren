@@ -1,11 +1,10 @@
 //! Window frame: navigation, status bar, feedback panel and stage.
 
 use super::{MiditierenApp, Page, Piece};
-use crate::chart::TimingChart;
+use crate::chart::{ProgressChart, ProgressPoint, TimingChart};
 use crate::music;
 use crate::music::Notation;
 use crate::practice::{self, Mode, Verdict};
-use crate::rhythm::Meter;
 use crate::song::Hand;
 use crate::stage::{self, BeatDisplay, KeyLabels, Lane, StageView};
 use crate::synth::Instrument;
@@ -221,6 +220,8 @@ impl MiditierenApp {
             self.reading_feedback(ui);
         } else if self.shows_analysis() {
             self.analysis_feedback(ui);
+        } else if self.page == Page::History {
+            self.history_feedback(ui);
         } else if let Some(summary) = self.summary.clone() {
             self.result(ui, &summary);
         } else {
@@ -359,8 +360,7 @@ impl MiditierenApp {
             }
             if let Some(next) = next {
                 if ui.button("Nächster Abschnitt").clicked() {
-                    self.section = Some(next);
-                    self.reset();
+                    self.choose_section(Some(next));
                 }
             } else if let Some(next) = self.next_entry() {
                 if ui.button("Nächstes Stück").clicked() {
@@ -408,6 +408,11 @@ impl MiditierenApp {
                 Some(chart) => Lane::Analysis(chart),
                 None => Lane::Hint("Spiel einfach los"),
             },
+            Page::History => match (self.analysis_chart(), self.shown_exercise()) {
+                (Some(chart), _) => Lane::Analysis(chart),
+                (None, Some(exercise)) => Lane::Progress(self.progress_chart(&exercise)),
+                (None, None) => Lane::Hint("Noch keine Taktanalysen"),
+            },
         };
         let labels = match (self.page, self.saved.key_labels) {
             // Names on the keys would give the answer away.
@@ -420,7 +425,7 @@ impl MiditierenApp {
             held: &self.held,
             targets: &self.practice.targets,
             next: self.highlighted_keys(),
-            meter: song.map_or(Meter::FOUR_FOUR, |s| s.meter),
+            timeline: self.practice.timeline(),
             fifths: song.map_or(0, |s| s.fifths),
             start_beat: self.practice.start_beat,
             end_beat: self.practice.end_beat,
@@ -432,13 +437,14 @@ impl MiditierenApp {
     }
 
     fn shows_analysis(&self) -> bool {
-        self.page == Page::Record && self.run.is_none() && self.analysis_chart().is_some()
+        self.run.is_none() && self.shown_analysis().is_some()
     }
 
     fn analysis_chart(&self) -> Option<TimingChart<'_>> {
-        let (index, take) = self.analysed_take()?;
-        let analysis = take.analysis.as_ref()?;
-        let player = self.player.as_ref().filter(|p| p.take == index);
+        let analysis = self.shown_analysis()?;
+        let take = self.analysed_take().filter(|_| self.page == Page::Record);
+        let player = self.player.as_ref();
+        let player = player.filter(|p| take.is_some_and(|(index, _)| p.take == index));
         Some(TimingChart {
             analysis,
             tolerance: self.saved.tolerance.ms(),
@@ -448,6 +454,18 @@ impl MiditierenApp {
             },
             playhead: player.map(|p| super::signed_seconds(p.started, Instant::now())),
         })
+    }
+
+    fn progress_chart(&self, exercise: &str) -> ProgressChart {
+        let tolerance = self.saved.tolerance.ms();
+        let points = self.history.of(exercise).map(|session| ProgressPoint {
+            percent: session.analysis.counts(tolerance).percent(),
+            label: session.short_date(),
+            details: format!("{}\n{}", session.date(), session.analysis.tempo),
+        });
+        ProgressChart {
+            points: points.collect(),
+        }
     }
 
     /// Offers the analysis of the latest recording after a run.

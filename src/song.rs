@@ -3,6 +3,7 @@
 use crate::fingering;
 use crate::music::{self, Accidentals};
 use crate::rhythm::{Groove, Meter};
+use crate::timeline::Timeline;
 use anyhow::{bail, Context, Result};
 use midly::{MetaMessage, MidiMessage, Smf, Timing, TrackEventKind};
 use std::collections::{BTreeMap, HashMap};
@@ -102,9 +103,8 @@ pub struct Song {
     /// Title and intro may contain tone names in braces.
     pub title: String,
     pub intro: String,
-    /// Quarter notes per minute.
-    pub bpm: f64,
-    pub meter: Meter,
+    /// Meter and tempo.
+    pub timeline: Timeline,
     /// Key signature: number of sharps, or flats if negative.
     pub fifths: i32,
     /// Center for spelling tones, see [`music::spell`]. Usually equals `fifths`.
@@ -127,6 +127,17 @@ impl Song {
             .iter()
             .map(|n| n.start + n.duration)
             .fold(0.0, f64::max)
+    }
+
+    /// For example "3/4-Takt" or "4/4-Takt mit Tempowechseln".
+    pub fn meter_text(&self) -> String {
+        let changes = match (self.timeline.changes_meter(), self.timeline.changes_tempo()) {
+            (true, true) => " mit Takt- und Tempowechseln",
+            (true, false) => " mit Taktwechseln",
+            (false, true) => " mit Tempowechseln",
+            (false, false) => "",
+        };
+        format!("{}-Takt{changes}", self.timeline.first_meter().label())
     }
 
     pub fn has_hand(&self, hand: Hand) -> bool {
@@ -296,7 +307,7 @@ fn parse_pitch(name: &str) -> Result<u8> {
     }
 }
 
-/// Imports a standard MIDI file. Only the first tempo and time signature are used.
+/// Imports a standard MIDI file.
 /// `choice` lists the voices to play; without it a suitable selection is made.
 pub fn import_midi(title: &str, bytes: &[u8], choice: Option<&[usize]>) -> Result<Song> {
     let smf = Smf::parse(bytes).context("Das ist keine lesbare MIDI-Datei.")?;
@@ -304,8 +315,8 @@ pub fn import_midi(title: &str, bytes: &[u8], choice: Option<&[usize]>) -> Resul
         Timing::Metrical(ticks) if ticks.as_int() > 0 => f64::from(ticks.as_int()),
         _ => bail!("MIDI-Dateien mit SMPTE-Zeitbasis werden nicht unterstützt."),
     };
-    let mut bpm = None;
-    let mut meter = None;
+    let mut tempos = Vec::new();
+    let mut meters = Vec::new();
     let mut voices: Vec<RawVoice> = Vec::new();
     let mut programs: HashMap<u8, u8> = HashMap::new();
 
@@ -319,12 +330,14 @@ pub fn import_midi(title: &str, bytes: &[u8], choice: Option<&[usize]>) -> Resul
             tick += u64::from(event.delta.as_int());
             match event.kind {
                 TrackEventKind::Meta(MetaMessage::Tempo(us)) if us.as_int() > 0 => {
-                    bpm.get_or_insert(60_000_000.0 / f64::from(us.as_int()));
+                    let beat = tick as f64 / ticks_per_beat;
+                    tempos.push((beat, 60_000_000.0 / f64::from(us.as_int())));
                 }
                 TrackEventKind::Meta(MetaMessage::TimeSignature(num, den, _, _))
                     if num > 0 && den <= 5 =>
                 {
-                    meter.get_or_insert(Meter::from_signature(u32::from(num), 1 << den));
+                    let beat = tick as f64 / ticks_per_beat;
+                    meters.push((beat, Meter::from_signature(u32::from(num), 1 << den)));
                 }
                 TrackEventKind::Meta(MetaMessage::TrackName(name)) if track_name.is_empty() => {
                     track_name = decode_name(name);
@@ -402,8 +415,7 @@ pub fn import_midi(title: &str, bytes: &[u8], choice: Option<&[usize]>) -> Resul
     let mut song = Song {
         title: title.to_owned(),
         intro: String::new(),
-        bpm: bpm.unwrap_or(120.0),
-        meter: meter.unwrap_or(Meter::FOUR_FOUR),
+        timeline: Timeline::new(meters, tempos),
         fifths,
         spelling: fifths,
         transposed: 0,
@@ -415,9 +427,9 @@ pub fn import_midi(title: &str, bytes: &[u8], choice: Option<&[usize]>) -> Resul
     };
     song.sections = split_into_sections(&song);
     song.intro = format!(
-        "Eigene MIDI-Datei im {}-Takt. {} Hände, Fingersatz und Abschnitte sind automatisch \
+        "Eigene MIDI-Datei im {}. {} Hände, Fingersatz und Abschnitte sind automatisch \
          zugeordnet.",
-        song.meter.label(),
+        song.meter_text(),
         describe(&song.notes, song.fifths)
     );
     Ok(song)
@@ -501,11 +513,12 @@ fn assign_hands(mut voices: Vec<Vec<Note>>) -> Vec<Note> {
 
 /// Splits a song into parts of four bars and leaves out empty ones.
 fn split_into_sections(song: &Song) -> Vec<Section> {
-    const BARS: u64 = 4;
-    let length = BARS as f64 * song.meter.bar_len();
-    let mut parts: BTreeMap<u64, Vec<Note>> = BTreeMap::new();
+    const BARS: u32 = 4;
+    let start_of = |part: u32| song.timeline.bar(part.saturating_mul(BARS)).start;
+    let mut parts: BTreeMap<u32, Vec<Note>> = BTreeMap::new();
     for note in &song.notes {
-        let part = ((note.start + CHORD_EPSILON) / length) as u64;
+        // Together with the tolerance of the timeline this is just below CHORD_EPSILON.
+        let part = song.timeline.bar_at(note.start + 0.049).index / BARS;
         parts.entry(part).or_default().push(note.clone());
     }
     parts
@@ -513,8 +526,8 @@ fn split_into_sections(song: &Song) -> Vec<Section> {
         .map(|(part, notes)| Section {
             name: format!("Takte {}–{}", part * BARS + 1, (part + 1) * BARS),
             explanation: describe(&notes, song.fifths),
-            start: part as f64 * length,
-            end: (part + 1) as f64 * length,
+            start: start_of(part),
+            end: start_of(part + 1),
         })
         .collect()
 }
@@ -614,13 +627,40 @@ mod tests {
         smf.write_std(&mut bytes).unwrap();
 
         let song = import_midi("Test", &bytes, None).unwrap();
-        assert!((song.bpm - 100.0).abs() < 1e-6);
-        assert_eq!(song.meter.label(), "6/8");
-        assert_eq!(song.meter.bar_len(), 3.0);
+        assert!((song.timeline.bpm_at(0.0) - 100.0).abs() < 1e-6);
+        assert_eq!(song.timeline.first_meter(), Meter::SIX_EIGHT);
+        assert_eq!(song.meter_text(), "6/8-Takt");
         assert_eq!(song.notes[0].hand, Hand::Right);
         assert_eq!(song.notes[1].hand, Hand::Left);
         assert_eq!((song.notes[1].start, song.notes[1].duration), (1.0, 2.0));
         assert_eq!(song.sections.len(), 1);
+    }
+
+    #[test]
+    fn meter_and_tempo_changes_are_imported() {
+        let meta = |delta: u32, message| TrackEvent {
+            delta: delta.into(),
+            kind: TrackEventKind::Meta(message),
+        };
+        let mut smf = Smf::new(Header::new(Format::Parallel, Timing::Metrical(1.into())));
+        smf.tracks.push(vec![
+            meta(0, MetaMessage::Tempo(1_000_000.into())),
+            meta(0, MetaMessage::TimeSignature(4, 2, 24, 8)),
+            meta(8, MetaMessage::TimeSignature(3, 2, 24, 8)),
+            meta(0, MetaMessage::Tempo(500_000.into())),
+        ]);
+        let notes = (0..8).flat_map(|_| [note_event(0, 60, 90), note_event(4, 60, 0)]);
+        smf.tracks.push(notes.collect());
+        let mut bytes = Vec::new();
+        smf.write_std(&mut bytes).unwrap();
+
+        let song = import_midi("x", &bytes, None).unwrap();
+        assert_eq!(song.meter_text(), "4/4-Takt mit Takt- und Tempowechseln");
+        assert_eq!(song.timeline.seconds(10.0), 9.0);
+        let bounds: Vec<(f64, f64)> = song.sections.iter().map(|s| (s.start, s.end)).collect();
+        // Two bars of four and two of three quarters, then only bars of three.
+        assert_eq!(bounds, [(0.0, 14.0), (14.0, 26.0), (26.0, 38.0)]);
+        assert_eq!(song.sections[1].name, "Takte 5–8");
     }
 
     /// Builds a file with one track per `(name, program, pitches)`.

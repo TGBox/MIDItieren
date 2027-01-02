@@ -4,6 +4,7 @@ use crate::fingering;
 use crate::music::{self, Names};
 use crate::rhythm::{Groove, Meter};
 use crate::song::{Hand, Note, Section, Song};
+use crate::timeline::Timeline;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -347,8 +348,7 @@ impl ScaleSetup {
         Song {
             title: self.title(),
             intro: self.kind.explanation().to_owned(),
-            bpm: 80.0,
-            meter,
+            timeline: Timeline::steady(meter, 80.0),
             fifths,
             spelling: fifths,
             transposed: 0,
