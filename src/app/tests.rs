@@ -210,6 +210,35 @@ fn sheet_music_is_saved_as_pdf() {
 }
 
 #[test]
+fn songs_are_transposed_and_respelled() {
+    let mut app = app();
+    let (elise, tannenbaum) = (
+        index_of(&app, "Für Elise (Anfang)"),
+        index_of(&app, "O Tannenbaum"),
+    );
+    app.select(tannenbaum);
+    let first = app.practice.targets[0].note.pitch;
+    app.choose_accidentals(Accidentals::Sharps);
+    assert_eq!(app.names().class(70), "Ais");
+    app.transpose(3);
+    assert_eq!(app.practice.targets[0].note.pitch, first + 3);
+    assert!(app.score_key().unwrap().starts_with("O Tannenbaum (+3) | "));
+    app.choose_accidentals(Accidentals::Key);
+    assert_eq!(app.names().class(70), "B");
+
+    // Every song keeps its own key, lessons are not changed.
+    app.select(elise);
+    assert_eq!(app.song().unwrap().transposed, 0);
+    app.select(tannenbaum);
+    assert_eq!(app.song().unwrap().transposed, 3);
+    app.open_page(Page::Lessons);
+    assert_eq!(app.song().unwrap().transposed, 0);
+    app.open_page(Page::Songs);
+    app.transpose(0);
+    assert!(app.variant.is_none() && app.saved.transpositions.is_empty());
+}
+
+#[test]
 fn own_pieces_can_be_removed() {
     let mut app = app();
     let count = app.entries.len();
@@ -425,6 +454,15 @@ fn screenshots() {
         app.reset();
         save(name, &mut h);
     }
+
+    let app = h.state_mut();
+    app.select(index_of(app, "O Tannenbaum"));
+    app.choose_accidentals(Accidentals::Sharps);
+    save("sheet_sharps", &mut h);
+    h.state_mut().transpose(4);
+    save("sheet_transposed", &mut h);
+    h.state_mut().transpose(0);
+    h.state_mut().choose_accidentals(Accidentals::Key);
 
     let app = h.state_mut();
     let index = index_of(app, "Blues: zwölf Takte");

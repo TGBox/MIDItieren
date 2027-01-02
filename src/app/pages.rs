@@ -5,12 +5,12 @@ use super::{HandFilter, MiditierenApp, Page, Piece};
 use crate::analysis::Tolerance;
 use crate::lessons::Category;
 use crate::library::SINGLE_FILES;
-use crate::music::Names;
+use crate::music::{self, Accidentals, Names};
 use crate::practice::{timing_text, Mode};
 use crate::reading::{ClefChoice, Level, Trainer};
 use crate::rhythm::{Groove, Meter, Metronome, Subdivision};
 use crate::scales::{Hands, Pattern, ScaleKind, ScaleSetup};
-use crate::song::{Hand, Song, Voice};
+use crate::song::{transposition_text, Hand, Song, Voice};
 use crate::theme;
 use egui::{Align, Button, Color32, DragValue, Layout, RichText, ScrollArea, Slider, TextEdit, Ui};
 use std::path::PathBuf;
@@ -431,6 +431,7 @@ impl MiditierenApp {
         });
         ui.label(muted(names.text(&song.intro)));
         self.voice_choice(ui, &song);
+        self.key_choice(ui, &song);
         ui.add_space(4.0);
         self.exercise_controls(ui, &song);
     }
@@ -463,6 +464,48 @@ impl MiditierenApp {
         if after != before && !after.is_empty() {
             self.choose_voices(after);
         }
+    }
+
+    /// Transposition and the way black keys are written.
+    fn key_choice(&mut self, ui: &mut Ui, song: &Song) {
+        if self.page != Page::Songs {
+            return;
+        }
+        let Some(original) = self.original_song().cloned() else {
+            return;
+        };
+        let names = self.names();
+        // The key is only named if the tones clearly match the signature.
+        let pitches = original.notes.iter().map(|n| (n.pitch, n.duration));
+        let key = music::estimate_key(pitches).filter(|k| k.fifths == original.fifths);
+        let accidentals = self.saved.accidentals;
+        let label = |semitones: i32| {
+            let text = match semitones {
+                0 => "Original".to_owned(),
+                n => transposition_text(n),
+            };
+            let Some(key) = &key else {
+                return text;
+            };
+            let moved = key.transposed(semitones);
+            let (_, spelling) = accidentals.apply(moved.fifths, moved.fifths);
+            format!("{text} ({})", names.text(&moved.name(spelling)))
+        };
+        ui.horizontal(|ui| {
+            ui.label("Tonart");
+            let mut semitones = song.transposed;
+            let options = original.transpositions().rev();
+            if choice(ui, "transposition", &mut semitones, options, label) {
+                self.transpose(semitones);
+            }
+            ui.label("Vorzeichen");
+            let mut accidentals = accidentals;
+            if choice(ui, "accidentals", &mut accidentals, Accidentals::ALL, |a| {
+                a.label().to_owned()
+            }) {
+                self.choose_accidentals(accidentals);
+            }
+        });
     }
 
     fn scale_header(&mut self, ui: &mut Ui) {
@@ -566,7 +609,10 @@ impl MiditierenApp {
         let Some(song) = self.song() else {
             return;
         };
-        let name = file_name(&self.names().text(&song.title));
+        let mut name = file_name(&self.names().text(&song.title));
+        if song.transposed != 0 {
+            name.push_str(&format!(" ({})", transposition_text(song.transposed)));
+        }
         self.stop();
         let path = rfd::FileDialog::new()
             .add_filter("PDF-Datei", &["pdf"])

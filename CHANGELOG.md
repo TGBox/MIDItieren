@@ -1,8 +1,13 @@
 # Changelog
 
+## SemVer v0.7.0
+
+- 2027-01-02 (3eee2fa): feat: transpose songs and choose sharps or flats
+
 ## SemVer v0.6.0
 
-- 2027-01-02 (3b81e99): feat: export songs as printable sheet music in PDF
+- 2027-01-02 (39caa9c): Merge pull request #7 from TGBox/claude/project-thread-9d7wmu
+- 2027-01-02 (ebd98d4): feat: export songs as printable sheet music in PDF
 
 ## SemVer v0.5.1
 

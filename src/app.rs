@@ -10,13 +10,13 @@ use crate::engrave::{self, PrintOptions};
 use crate::lessons::Category;
 use crate::library::{self, LibraryFile, ScanResult};
 use crate::midi_input::{InputEvent, KeyEvent, MidiKeyboard};
-use crate::music::{Names, Notation};
+use crate::music::{Accidentals, Names, Notation};
 use crate::practice::{Mode, Practice, Summary, Verdict};
 use crate::reading::{ClefChoice, Level, Trainer};
 use crate::recording::{Action, Recorder, Take};
 use crate::rhythm::{self, Drum, Groove, Meter, Metronome, Subdivision};
 use crate::scales::ScaleSetup;
-use crate::song::{self, Hand, Song};
+use crate::song::{self, transposition_text, Hand, Song};
 use crate::stage::KeyLabels;
 use crate::synth::{Instrument, Synth, TimedTone, Tone};
 use crate::theme;
@@ -152,6 +152,10 @@ struct Saved {
     folders: Vec<PathBuf>,
     /// Groups of the song list that differ from their default state.
     toggled_groups: BTreeSet<String>,
+    /// How black keys are written in songs.
+    accidentals: Accidentals,
+    /// Semitones by title, or by path for files. Songs in their own key are not listed.
+    transpositions: BTreeMap<String, i32>,
     /// Voices chosen by the user for imported files.
     voices: BTreeMap<PathBuf, Vec<usize>>,
 }
@@ -181,6 +185,8 @@ impl Default for Saved {
             imported: Vec::new(),
             folders: Vec::new(),
             toggled_groups: BTreeSet::new(),
+            accidentals: Accidentals::default(),
+            transpositions: BTreeMap::new(),
             voices: BTreeMap::new(),
         }
     }
@@ -285,6 +291,8 @@ pub struct MiditierenApp {
     files: Vec<LibraryFile>,
     /// Shown on the song page instead of `piece`.
     open_file: Option<OpenFile>,
+    /// The current song of the song page, transposed or respelled.
+    variant: Option<Arc<Song>>,
     /// Receives the files while the folders are being read.
     scan: Option<Receiver<ScanResult>>,
     search: String,
@@ -363,6 +371,7 @@ impl MiditierenApp {
             entries,
             files: Vec::new(),
             open_file: None,
+            variant: None,
             scan: None,
             search: String::new(),
             scale_song: Arc::new(saved.scale.song()),
@@ -409,8 +418,14 @@ impl MiditierenApp {
         self.notice = Some((text, false));
     }
 
-    /// Song on the current page, None on pages without exercises.
+    /// Song on the current page as it is played and shown, None on pages without exercises.
     fn song(&self) -> Option<&Arc<Song>> {
+        let variant = self.variant.as_ref().filter(|_| self.page == Page::Songs);
+        variant.or_else(|| self.original_song())
+    }
+
+    /// Song on the current page in its own key.
+    fn original_song(&self) -> Option<&Arc<Song>> {
         let index = match self.page {
             Page::Lessons => self.lesson,
             Page::Songs => match &self.open_file {
@@ -452,7 +467,53 @@ impl MiditierenApp {
         self.open_song();
     }
 
+    /// Key of the current song in the list of transpositions.
+    fn transposition_key(&self) -> Option<String> {
+        if self.page != Page::Songs {
+            return None;
+        }
+        match &self.open_file {
+            Some(file) => Some(file.path.display().to_string()),
+            None => self.original_song().map(|s| s.title.clone()),
+        }
+    }
+
+    fn transposition(&self) -> i32 {
+        let key = self.transposition_key();
+        let known = key.and_then(|k| self.saved.transpositions.get(&k));
+        known.copied().unwrap_or(0)
+    }
+
+    fn transpose(&mut self, semitones: i32) {
+        let Some(key) = self.transposition_key() else {
+            return;
+        };
+        if semitones == 0 {
+            self.saved.transpositions.remove(&key);
+        } else {
+            self.saved.transpositions.insert(key, semitones);
+        }
+        self.update_variant();
+        self.reset();
+    }
+
+    fn choose_accidentals(&mut self, accidentals: Accidentals) {
+        self.saved.accidentals = accidentals;
+        self.update_variant();
+        self.reset();
+    }
+
+    /// Lessons explain certain keys, so only songs are changed.
+    fn update_variant(&mut self) {
+        let (semitones, accidentals) = (self.transposition(), self.saved.accidentals);
+        let is_changed = semitones != 0 || accidentals != Accidentals::Key;
+        let song = self.original_song();
+        let song = song.filter(|_| is_changed && self.page == Page::Songs);
+        self.variant = song.map(|s| Arc::new(s.variant(semitones, accidentals)));
+    }
+
     fn open_song(&mut self) {
+        self.update_variant();
         // Beginners start with the first section instead of the whole song.
         self.section = Some(0);
         self.hands = HandFilter::Both;
@@ -519,7 +580,10 @@ impl MiditierenApp {
         let part = self.section.and_then(|i| song.sections.get(i));
         let part = part.map_or("Ganzes Stück", |s| s.name.as_str());
         let percent = self.saved.tempo_percent;
-        let text = format!("{}, {part}, {percent} % Tempo", song.title);
+        let mut text = format!("{}, {part}, {percent} % Tempo", song.title);
+        if song.transposed != 0 {
+            text.push_str(&format!(", {}", transposition_text(song.transposed)));
+        }
         (text, song.spelling)
     }
 
@@ -548,8 +612,12 @@ impl MiditierenApp {
 
     /// Title used for saved results.
     fn score_title(&self) -> Option<String> {
-        let title = &self.song()?.title;
-        Some(if self.page == Page::Scales {
+        let song = self.song()?;
+        let title = &song.title;
+        Some(if song.transposed != 0 {
+            // Another key is another exercise.
+            format!("{title} ({:+})", song.transposed)
+        } else if self.page == Page::Scales {
             let scale = self.saved.scale;
             format!("{title} {:?} {}", scale.pattern, scale.octaves)
         } else {
@@ -1127,6 +1195,8 @@ impl MiditierenApp {
     fn forget_file(&mut self, path: &Path) {
         self.saved.imported.retain(|p| p != path);
         self.saved.voices.remove(path);
+        let key = path.display().to_string();
+        self.saved.transpositions.remove(&key);
         self.files.retain(|f| f.root.is_some() || f.path != path);
         self.close_file(|open| open == path);
     }
@@ -1135,6 +1205,8 @@ impl MiditierenApp {
     fn forget_folder(&mut self, root: &Path) {
         self.saved.folders.retain(|f| f != root);
         self.saved.voices.retain(|path, _| !path.starts_with(root));
+        let transpositions = &mut self.saved.transpositions;
+        transpositions.retain(|path, _| !Path::new(path).starts_with(root));
         self.files.retain(|f| f.root.as_deref() != Some(root));
         self.close_file(|open| open.starts_with(root));
         self.read_folders();

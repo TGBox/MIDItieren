@@ -137,6 +137,7 @@ fn build(lesson: &Lesson) -> Result<Song> {
         meter: lesson.meter,
         fifths: lesson.fifths,
         spelling: spelling_center(lesson),
+        transposed: 0,
         groove: lesson.groove,
         prefers_sheet: lesson.sheet,
         voices: Vec::new(),

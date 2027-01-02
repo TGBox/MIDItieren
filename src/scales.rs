@@ -351,6 +351,7 @@ impl ScaleSetup {
             meter,
             fifths,
             spelling: fifths,
+            transposed: 0,
             groove: Groove::Click,
             prefers_sheet: false,
             voices: Vec::new(),
